@@ -87,7 +87,7 @@ void FFogOfWarModule::StartupModule()
 			FPaths::Combine(Plugin->GetBaseDir(), TEXT("Shaders")));
 	}
 
-	// FogOfWar loads in PostConfigInit. Put its ownership rules into the live
+	// FogOfWar loads in PostConfigInit. Put its phase registration settings into the live
 	// Mass config cache now, before UMassEntitySettings constructs processor
 	// CDOs. This is deterministic even when MassBattle's plugin config was
 	// mounted after FogOfWar's config and would otherwise win the scalar merge.
@@ -155,7 +155,7 @@ void FFogOfWarModule::InjectProcessorRegistrationConfig()
 	UE_LOG(
 		LogFogOfWar,
 		Log,
-		TEXT("Injected Mass processor ownership before CDO construction: OriginalRender=%s FogRender=%s."),
+		TEXT("Injected Mass phase registration before CDO construction: OriginalRender=%s FogRender=%s."),
 		bOriginalRender ? TEXT("True") : TEXT("False"),
 		bFogRender ? TEXT("True") : TEXT("False"));
 }
@@ -178,8 +178,8 @@ void FFogOfWarModule::AuditProcessorPipeline()
 
 	// Also covers CDOs that another module happened to instantiate before the
 	// early cache injection. If the phase list is already frozen, the audit
-	// below reports an ownership violation instead of running either a
-	// fallback or a dual-writer pipeline.
+	// below reports unexpected phase registration. Manual processor ownership
+	// is audited by the project processor bridge.
 	UE::FogOfWar::Private::ApplyProcessorCDORegistrationValue(
 		UE::FogOfWar::Private::OriginalRenderSection,
 		UMassBattleAgentRenderProcessor::StaticClass(),
@@ -202,19 +202,19 @@ void FFogOfWarModule::AuditProcessorPipeline()
 	const bool bHasFogRender = UE::FogOfWar::Private::IsProcessorClassInPhaseList(
 		PhaseConfigs, UMassBattleFogAgentRenderProcessor::StaticClass());
 
-	// The replacement exclusively owns MassBattleFrame's VAT/Actor state stage.
-	const bool bPipelineOwned = !bHasOriginalRender && bHasFogRender;
+	// The project processor bridge selects the manual render processor.
+	const bool bPhaseRegistrationValid = !bOriginalRender && !bFogRender && !bHasOriginalRender && !bHasFogRender;
 
-	if (bPipelineOwned)
+	if (bPhaseRegistrationValid)
 	{
-		UE_LOG(LogFogOfWar, Log, TEXT("Mass render pipeline audit passed: FogOfWar exclusively owns the MBF VAT/Actor render state stage."));
+		UE_LOG(LogFogOfWar, Log, TEXT("Mass phase registration audit passed: neither original nor Fog render processor is auto-registered."));
 	}
 	else
 	{
 		UE_LOG(
 			LogFogOfWar,
 			Error,
-			TEXT("Mass render pipeline ownership is invalid (OriginalRender=%s FogRender=%s). No compatibility or dual-writer mode is supported."),
+			TEXT("Mass phase registration is invalid (OriginalRender=%s FogRender=%s). Both render processors must remain absent from automatic phases."),
 			bHasOriginalRender ? TEXT("Present") : TEXT("Absent"),
 			bHasFogRender ? TEXT("Present") : TEXT("Absent"));
 	}

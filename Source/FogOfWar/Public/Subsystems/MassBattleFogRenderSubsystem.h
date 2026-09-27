@@ -6,6 +6,7 @@
 #include "CoreMinimal.h"
 #include "Mass/EntityHandle.h"
 #include "Subsystems/WorldSubsystem.h"
+#include "EngineDefines.h"
 #include "MassBattleFogRenderSubsystem.generated.h"
 
 struct FMassBattleFogAttackRevealObservation

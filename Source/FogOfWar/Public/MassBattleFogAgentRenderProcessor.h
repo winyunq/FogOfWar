@@ -117,14 +117,14 @@ private:
 	/** Position/velocity-only sampling over the already filtered source membership. */
 	FMassEntityQuery VisionSourceSampleQuery;
 
-	FSpinLockArray<FMassEntityHandle> RegistrationQueue;
-	FSpinLockArray<FVector4f> VisionSourceQueue;
-	FSpinLockArray<FMassEntityHandle> VisionSourceEntityQueue;
-	FSpinLockArray<FVector4f> MinimapVisionSourceUnitQueue;
-	FSpinLockArray<FVector4f> MinimapFriendlyNonVisionUnitQueue;
-	FSpinLockArray<FVector4f> MinimapOtherUnitQueue;
-	FSpinLockArray<FVector4f> MinimapFogVisibleUnitQueue;
-	FSpinLockArray<FMassBattleFogAttackRevealObservation> AttackRevealQueue;
+	FParallelGatherer<FMassEntityHandle> RegistrationQueue;
+	FParallelGatherer<FVector4f> VisionSourceQueue;
+	FParallelGatherer<FMassEntityHandle> VisionSourceEntityQueue;
+	FParallelGatherer<FVector4f> MinimapVisionSourceUnitQueue;
+	FParallelGatherer<FVector4f> MinimapFriendlyNonVisionUnitQueue;
+	FParallelGatherer<FVector4f> MinimapOtherUnitQueue;
+	FParallelGatherer<FVector4f> MinimapFogVisibleUnitQueue;
+	FParallelGatherer<FMassBattleFogAttackRevealObservation> AttackRevealQueue;
 	// Presentation-only phase. It is sampled once before the parallel minimap scan
 	// and flipped only after a new snapshot has been published on the game thread.
 	bool bMinimapCombatFlashWhite = true;

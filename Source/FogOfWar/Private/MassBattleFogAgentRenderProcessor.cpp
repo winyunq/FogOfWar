@@ -339,7 +339,7 @@ UMassBattleFogAgentRenderProcessor::UMassBattleFogAgentRenderProcessor()
 
 	ExecutionFlags = (int32)(EProcessorExecutionFlags::Client | EProcessorExecutionFlags::Standalone);
 	ProcessingPhase = EMassProcessingPhase::FrameEnd;
-	bAutoRegisterWithProcessingPhases = true;
+	bAutoRegisterWithProcessingPhases = false;
 	bRequiresGameThreadExecution = true;
 
 	ExecutionPriority = 10;
@@ -362,7 +362,7 @@ void UMassBattleFogAgentRenderProcessor::ConfigureQueries(const TSharedRef<FMass
 
 	FEntityQueryBuilder(EntityQuery)
 		.All<FAgentTag>()
-		.Optional<FNotRenderingTag, FRenderingWithParticleTag, FRenderingWithActorTag, FRenderingTag, FAppearingTag, FDyingTag>()
+		.Optional<FAppearingTag, FDyingTag>()
 		.All<FSubType, FStyleType, FTeam, FLocating, FRotating, FCollider, FVisualize, FHealth, FHealthBar, FAppear, FAttack, FHit, FDeath, FMove, FDefence, FDebuffing>(MARO)
 		.All<FEntityFlagFragment, FDeterminism, FScaling, FVisualizing, FTextPop, FAttacking, FMoving>(MARW)
 		.Optional<FMassBattleFogLastSeenFragment>(MARW)
@@ -375,13 +375,13 @@ void UMassBattleFogAgentRenderProcessor::ConfigureQueries(const TSharedRef<FMass
 	FEntityQueryBuilder(ProjectileInterpQuery)
 		.All<FProjectileTag>()
 		.All<FProjectileParams, FLocating, FRotating, FScaling>(MARO)
-		.All<FProjectileRendering>(MARW)
+		.All<FProjectileVisualizing>(MARW)
 		.RegisterWithProcessor(*this);
 
 	FEntityQueryBuilder(LootInterpQuery)
 		.All<FLootTag>()
 		.All<FLootParams, FLocating, FRotating, FScaling>(MARO)
-		.All<FLootRendering>(MARW)
+		.All<FLootVisualizing>(MARW)
 		.RegisterWithProcessor(*this);
 
 	FEntityQueryBuilder(MinimapSnapshotQuery)
@@ -671,12 +671,12 @@ void UMassBattleFogAgentRenderProcessor::RefreshActiveRenderWorkSet(
 						if (bFriendly && bProvidesVision)
 						{
 							const FVector3f& Velocity = MovingList[Index].CurrentVelocity;
-							VisionSourceQueue.Items.Add(FVector4f(
+							VisionSourceQueue.GetThreadBuffer().Add(FVector4f(
 								static_cast<float>(Location.X),
 								static_cast<float>(Location.Y),
 								Velocity.X,
 								Velocity.Y));
-							VisionSourceEntityQueue.Items.Add(Entity);
+							VisionSourceEntityQueue.GetThreadBuffer().Add(Entity);
 						}
 					}
 
@@ -832,12 +832,12 @@ void UMassBattleFogAgentRenderProcessor::RefreshActiveRenderWorkSet(
 						FogPolicy = MassAPI.GetConstSharedFragmentPtr<FMassBattleFogVisionSourceFragment>(Entity);
 						if (!FogPolicy || FogPolicy->bProvidesVision)
 						{
-							VisionSourceQueue.Items.Add(FVector4f(
+							VisionSourceQueue.GetThreadBuffer().Add(FVector4f(
 								static_cast<float>(GridLocation.X),
 								static_cast<float>(GridLocation.Y),
 								static_cast<float>(GridData.CurrentVelX),
 								static_cast<float>(GridData.CurrentVelY)));
-							VisionSourceEntityQueue.Items.Add(Entity);
+							VisionSourceEntityQueue.GetThreadBuffer().Add(Entity);
 						}
 					}
 				}
@@ -1023,6 +1023,12 @@ void UMassBattleFogAgentRenderProcessor::RefreshActiveRenderWorkSet(
 
 	bRenderWorkSetInitialized = true;
 	LastRenderWorkSetRevision = FogRenderSubsystem.GetRenderWorkSetRevision();
+	if (bCollectVisionSources)
+	{
+		VisionSourceQueue.Merge();
+		VisionSourceEntityQueue.Merge();
+	}
+
 	CSV_CUSTOM_STAT(FogMassBattleRender, SpatialOccupiedCells, OccupiedCellVisits, ECsvCustomStatOp::Set);
 	CSV_CUSTOM_STAT(FogMassBattleRender, SpatialCandidates, SpatialCandidateVisits, ECsvCustomStatOp::Set);
 	CSV_CUSTOM_STAT(FogMassBattleRender, FogVisibilityTests, FogVisibilityTests, ECsvCustomStatOp::Set);
@@ -1428,7 +1434,6 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 		auto EventList = Context.GetFragmentView<FAgentEvent>();
 		auto AgentDebugList = Context.GetFragmentView<FAgentDebug>();
 
-		const bool bChunkHasRenderingTag = Context.DoesArchetypeHaveTag<FRenderingTag>();
 		const bool bChunkHasAgentDebug = AgentDebugList.Num() > 0;
 
 		for (int32 i = 0; i < NumEntities; ++i)
@@ -1476,14 +1481,11 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				&& FogVisibilityState < 3u
 				&& FogRenderSubsystem->IsInsideRenderWindow(FogLastSeen->SnapshotLocation);
 
-			// ============== SIM TICK ONLY: Handle tag changes ==============
+			// ============== SIM TICK ONLY: Handle render-state changes ==============
 			if (bIsSimTick)
 			{
-				// Fog never changes Mass tags. Tag transitions remain exclusively tied
-				// to MBF's authored bEnable state; otherwise a unit crossing a fog edge
-				// would trigger an archetype migration.
-				// Actor representations intentionally do not carry FRenderingTag, so use
-				// Add/Remove instead of an unconditional Swap.
+				// Match the framework's per-instance render flags. Fog visibility does not
+				// change the authored render enable state or migrate the archetype.
 				if (!bRenderEnabled)
 				{
 					Rendering.InstanceId = INDEX_NONE;
@@ -1497,12 +1499,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 					{
 						if (Flags.HasFlag(RenderingFlag))
 						{
-							Context.Defer().SwapTags<FRenderingTag, FNotRenderingTag>(Entity);
 							Flags.ClearFlag(RenderingFlag);
-						}
-						else
-						{
-							Context.Defer().AddTag<FNotRenderingTag>(Entity);
 						}
 						Flags.SetFlag(NotRenderingFlag);
 					}
@@ -1514,12 +1511,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				{
 					if (Rendering.CurrentRepresentation == ERepresentationMode::Particle)
 					{
-						Context.Defer().SwapTags<FNotRenderingTag, FRenderingTag>(Entity);
 						Flags.SetFlag(RenderingFlag);
-					}
-					else
-					{
-						Context.Defer().RemoveTag<FNotRenderingTag>(Entity);
 					}
 					Flags.ClearFlag(NotRenderingFlag);
 				}
@@ -1626,19 +1618,16 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 					const bool bActorShouldSubmit = !bUseRememberedSnapshot;
 					if (Flags.HasFlag(RenderingWithParticleFlag))
 					{
-						Context.Defer().SwapTags<FRenderingWithParticleTag, FRenderingWithActorTag>(Entity);
 						Flags.ClearFlag(RenderingWithParticleFlag);
 						Flags.SetFlag(RenderingWithActorFlag);
 					}
 					else if (!Flags.HasFlag(RenderingWithActorFlag))
 					{
-						Context.Defer().AddTag<FRenderingWithActorTag>(Entity);
 						Flags.SetFlag(RenderingWithActorFlag);
 					}
 
 					if (Flags.HasFlag(RenderingFlag))
 					{
-						Context.Defer().RemoveTag<FRenderingTag>(Entity);
 						Flags.ClearFlag(RenderingFlag);
 					}
 					if (bActorShouldSubmit
@@ -1662,14 +1651,12 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				{
 					if (Flags.HasFlag(RenderingWithActorFlag))
 					{
-						Context.Defer().SwapTags<FRenderingWithActorTag, FRenderingWithParticleTag>(Entity);
 						Flags.ClearFlag(RenderingWithActorFlag);
 						Flags.SetFlag(RenderingWithParticleFlag);
 						MS.ActorRecycleQueue.Enqueue({ Entity, Determinism.UniqueID });
 					}
 					else if (!Flags.HasFlag(RenderingWithParticleFlag))
 					{
-						Context.Defer().AddTag<FRenderingWithParticleTag>(Entity);
 						Flags.SetFlag(RenderingWithParticleFlag);
 					}
 				}
@@ -1853,7 +1840,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				AdvanceAll(Animating.Level3State, bL3Reset0, bL3Reset1, bL3Reset2);
 
 				//TRACE_CPUPROFILER_EVENT_SCOPE_STR("RenderUpdate");
-				if (!bChunkHasRenderingTag)
+				if (!Flags.HasFlag(RenderingFlag))
 				{
 					LocalRegistration.Add(Entity);
 					continue;
@@ -1883,7 +1870,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 					}
 					continue;
 				}
-				if (!bChunkHasRenderingTag)
+				if (!Flags.HasFlag(RenderingFlag))
 				{
 					Rendering.InstanceId = INDEX_NONE;
 					Rendering.bInterpInitialized = false;
@@ -2394,12 +2381,12 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 
 		if (bIsSimTick)
 		{
-			if (LocalAnimEvents.Num() > 0) MB.OnAnimStateChangeQueue.Append(LocalAnimEvents);
-			if (LocalRegistration.Num() > 0) RegistrationQueue.Append(LocalRegistration);
+			if (LocalAnimEvents.Num() > 0) MB.OnAnimStateChangeQueue.GetThreadBuffer().Append(LocalAnimEvents);
+			if (LocalRegistration.Num() > 0) RegistrationQueue.GetThreadBuffer().Append(LocalRegistration);
 		}
 		if (LocalAttackReveals.Num() > 0)
 		{
-			AttackRevealQueue.Append(LocalAttackReveals);
+			AttackRevealQueue.GetThreadBuffer().Append(LocalAttackReveals);
 		}
 	};
 
@@ -2420,6 +2407,9 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			}
 		}
 	}
+
+	RegistrationQueue.Merge();
+	AttackRevealQueue.Merge();
 
 	// The minimap needs an all-world snapshot at a low frequency, but that does
 	// not justify running the heavy render/animation query for N agents. Keep the
@@ -2512,12 +2502,20 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 					}
 				}
 
-				if (!LocalVisionSources.IsEmpty()) MinimapVisionSourceUnitQueue.Append(LocalVisionSources);
-				if (!LocalFriendlyNonVision.IsEmpty()) MinimapFriendlyNonVisionUnitQueue.Append(LocalFriendlyNonVision);
-				if (!LocalOther.IsEmpty()) MinimapOtherUnitQueue.Append(LocalOther);
-				if (!LocalFogVisible.IsEmpty()) MinimapFogVisibleUnitQueue.Append(LocalFogVisible);
+				if (!LocalVisionSources.IsEmpty()) MinimapVisionSourceUnitQueue.GetThreadBuffer().Append(LocalVisionSources);
+				if (!LocalFriendlyNonVision.IsEmpty()) MinimapFriendlyNonVisionUnitQueue.GetThreadBuffer().Append(LocalFriendlyNonVision);
+				if (!LocalOther.IsEmpty()) MinimapOtherUnitQueue.GetThreadBuffer().Append(LocalOther);
+				if (!LocalFogVisible.IsEmpty()) MinimapFogVisibleUnitQueue.GetThreadBuffer().Append(LocalFogVisible);
 			},
 			FMassEntityQuery::EParallelExecutionFlags::AutoBalance);
+	}
+
+	if (bCollectMinimapSnapshot)
+	{
+		MinimapVisionSourceUnitQueue.Merge();
+		MinimapFriendlyNonVisionUnitQueue.Merge();
+		MinimapOtherUnitQueue.Merge();
+		MinimapFogVisibleUnitQueue.Merge();
 	}
 
 	bool bPublishVisionSources = bCollectVisionSources;
@@ -2561,7 +2559,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			}
 			if (!LocalVisionSources.IsEmpty())
 			{
-				VisionSourceQueue.Append(LocalVisionSources);
+				VisionSourceQueue.GetThreadBuffer().Append(LocalVisionSources);
 			}
 		};
 		if (!VisionSourceCollections.IsEmpty())
@@ -2582,6 +2580,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 					FMassEntityQuery::EParallelExecutionFlags::AutoBalance);
 			}
 		}
+		VisionSourceQueue.Merge();
 		bPublishVisionSources = true;
 		PublishedVisionCollectionRevision = VisionSourceEntityCollectionRevision;
 	}
@@ -3029,7 +3028,6 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				RegisterLastSeen->bShowingSnapshot = bRegisterRememberedSnapshot;
 			}
 
-			Context.Defer().AddTag<FRenderingTag>(EntityToRegister);
 			Flags.SetFlag(RenderingFlag);
 		}
 		RegistrationQueue.Reset();
@@ -3042,7 +3040,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 	ProjectileInterpQuery.ForEachEntityChunk(Context, [&](FMassExecutionContext& Ctx)
 	{
 		const int32 NumEntities = Ctx.GetNumEntities();
-		auto ProjRenderingList = Ctx.GetMutableFragmentView<FProjectileRendering>();
+		auto ProjRenderingList = Ctx.GetMutableFragmentView<FProjectileVisualizing>();
 		auto ParamsList = Ctx.GetFragmentView<FProjectileParams>();
 		auto LocatingList = Ctx.GetFragmentView<FLocating>();
 		auto RotatingList = Ctx.GetFragmentView<FRotating>();
@@ -3104,7 +3102,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 	LootInterpQuery.ForEachEntityChunk(Context, [&](FMassExecutionContext& Ctx)
 	{
 		const int32 NumEntities = Ctx.GetNumEntities();
-		auto LootRenderingList = Ctx.GetMutableFragmentView<FLootRendering>();
+		auto LootRenderingList = Ctx.GetMutableFragmentView<FLootVisualizing>();
 		auto ParamsList = Ctx.GetFragmentView<FLootParams>();
 		auto LocatingList = Ctx.GetFragmentView<FLocating>();
 		auto RotatingList = Ctx.GetFragmentView<FRotating>();
@@ -3408,7 +3406,7 @@ int32 UMassBattleFogAgentRenderProcessor::AddRenderBatch(AMassBattleAgentRendere
 // NEW HELPER: Calculate Play Rate based on User Logic
 // PlayRate = (TotalFrames / SampleRate) / TargetDuration
 // ------------------------------------------------------------------------------------------------
-static float CalculatePlayRate(float StartFrame, float EndFrame, float TargetDuration, int32 SampleRate)
+static float CalculateFogPlayRate(float StartFrame, float EndFrame, float TargetDuration, int32 SampleRate)
 {
 	if (TargetDuration <= KINDA_SMALL_NUMBER) return 1.0f;
 	float TotalFrames = FMath::Abs(EndFrame - StartFrame);
@@ -3418,7 +3416,7 @@ static float CalculatePlayRate(float StartFrame, float EndFrame, float TargetDur
 }
 
 // Renamed to prevent Unity Build collision with MassBattleAgentSubsystem.cpp::GetDataFromIndex
-static FVector4f GetAnimDataFromSlotIndex(const FAnimData& Data, int32 SlotIndex)
+static FVector4f GetFogAnimDataFromSlotIndex(const FAnimData& Data, int32 SlotIndex)
 {
 	switch (SlotIndex)
 	{
@@ -3445,14 +3443,14 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel1(FPerLevelAnimStat
 		{
 			case EAnimState::Idle:
 			case EAnimState::BS_IdleMove:
-				CurrentAnimData = GetAnimDataFromSlotIndex(Animation.AnimData.IdleAnimData, Animating.SelectedIdleAnimIndex);
+				CurrentAnimData = GetFogAnimDataFromSlotIndex(Animation.AnimData.IdleAnimData, Animating.SelectedIdleAnimIndex);
 				State.Index0 = static_cast<uint8>(CurrentAnimData.X);
 				State.StartFrame0 = static_cast<uint16>(CurrentAnimData.Z);
 				State.EndFrame0 = static_cast<uint16>(CurrentAnimData.W);
 				State.bLoop0 = true;
-				State.PlayRate0 = CalculatePlayRate(State.StartFrame0, State.EndFrame0, CurrentAnimData.Y, Animating.SampleRate);
+				State.PlayRate0 = CalculateFogPlayRate(State.StartFrame0, State.EndFrame0, CurrentAnimData.Y, Animating.SampleRate);
 				{
-					FVector4f MoveAnimCheck = GetAnimDataFromSlotIndex(Animation.AnimData.MoveAnimData, Animating.SelectedMoveAnimIndex);
+					FVector4f MoveAnimCheck = GetFogAnimDataFromSlotIndex(Animation.AnimData.MoveAnimData, Animating.SelectedMoveAnimIndex);
 					if (CurrentAnimData.X == MoveAnimCheck.X && Animating.PreviousAnimState == EAnimState::Move)
 						bOutReset0 = false; // Same anim - inherit play progress
 					else
@@ -3460,14 +3458,14 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel1(FPerLevelAnimStat
 				}
 				break;
 			case EAnimState::Move:
-				CurrentAnimData = GetAnimDataFromSlotIndex(Animation.AnimData.MoveAnimData, Animating.SelectedMoveAnimIndex);
+				CurrentAnimData = GetFogAnimDataFromSlotIndex(Animation.AnimData.MoveAnimData, Animating.SelectedMoveAnimIndex);
 				State.Index0 = static_cast<uint8>(CurrentAnimData.X);
 				State.StartFrame0 = static_cast<uint16>(CurrentAnimData.Z);
 				State.EndFrame0 = static_cast<uint16>(CurrentAnimData.W);
 				State.bLoop0 = true;
-				State.PlayRate0 = CalculatePlayRate(State.StartFrame0, State.EndFrame0, CurrentAnimData.Y, Animating.SampleRate);
+				State.PlayRate0 = CalculateFogPlayRate(State.StartFrame0, State.EndFrame0, CurrentAnimData.Y, Animating.SampleRate);
 				{
-					FVector4f IdleAnimCheck = GetAnimDataFromSlotIndex(Animation.AnimData.IdleAnimData, Animating.SelectedIdleAnimIndex);
+					FVector4f IdleAnimCheck = GetFogAnimDataFromSlotIndex(Animation.AnimData.IdleAnimData, Animating.SelectedIdleAnimIndex);
 					if (CurrentAnimData.X == IdleAnimCheck.X && Animating.PreviousAnimState == EAnimState::Idle)
 						bOutReset0 = false; // Same anim - inherit play progress
 					else
@@ -3475,60 +3473,60 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel1(FPerLevelAnimStat
 				}
 				break;
 			case EAnimState::Falling:
-				CurrentAnimData = GetAnimDataFromSlotIndex(Animation.AnimData.FallAnimData, Animating.SelectedFallAnimIndex);
+				CurrentAnimData = GetFogAnimDataFromSlotIndex(Animation.AnimData.FallAnimData, Animating.SelectedFallAnimIndex);
 				State.Index0 = static_cast<uint8>(CurrentAnimData.X);
 				State.StartFrame0 = static_cast<uint16>(CurrentAnimData.Z);
 				State.EndFrame0 = static_cast<uint16>(CurrentAnimData.W);
 				State.bLoop0 = true;
-				State.PlayRate0 = CalculatePlayRate(State.StartFrame0, State.EndFrame0, CurrentAnimData.Y, Animating.SampleRate);
+				State.PlayRate0 = CalculateFogPlayRate(State.StartFrame0, State.EndFrame0, CurrentAnimData.Y, Animating.SampleRate);
 				State.CurrentFrame0 = State.StartFrame0;
 				break;
 			case EAnimState::Appearing:
-				CurrentAnimData = GetAnimDataFromSlotIndex(Animation.AnimData.AppearAnimData, Animating.SelectedAppearAnimIndex);
+				CurrentAnimData = GetFogAnimDataFromSlotIndex(Animation.AnimData.AppearAnimData, Animating.SelectedAppearAnimIndex);
 				State.Index0 = static_cast<uint8>(CurrentAnimData.X);
 				State.StartFrame0 = static_cast<uint16>(CurrentAnimData.Z);
 				State.EndFrame0 = static_cast<uint16>(CurrentAnimData.W);
 				State.bLoop0 = false;
 				{
 					float TargetDur = (Appear.bCanPlayAnim && Appear.bAnimAsDuration) ? CurrentAnimData.Y : Appear.Duration;
-					State.PlayRate0 = CalculatePlayRate(State.StartFrame0, State.EndFrame0, TargetDur, Animating.SampleRate);
+					State.PlayRate0 = CalculateFogPlayRate(State.StartFrame0, State.EndFrame0, TargetDur, Animating.SampleRate);
 				}
 				State.CurrentFrame0 = State.StartFrame0;
 				break;
 			case EAnimState::BeingHit:
-				CurrentAnimData = GetAnimDataFromSlotIndex(Animation.AnimData.HitAnimData, Animating.SelectedHitAnimIndex);
+				CurrentAnimData = GetFogAnimDataFromSlotIndex(Animation.AnimData.HitAnimData, Animating.SelectedHitAnimIndex);
 				State.Index0 = static_cast<uint8>(CurrentAnimData.X);
 				State.StartFrame0 = static_cast<uint16>(CurrentAnimData.Z);
 				State.EndFrame0 = static_cast<uint16>(CurrentAnimData.W);
 				State.bLoop0 = false;
 				{
 					float TargetDur = (Hit.bPlayAnim && Hit.bAnimAsDuration) ? CurrentAnimData.Y : Hit.AnimLength;
-					State.PlayRate0 = CalculatePlayRate(State.StartFrame0, State.EndFrame0, TargetDur, Animating.SampleRate);
+					State.PlayRate0 = CalculateFogPlayRate(State.StartFrame0, State.EndFrame0, TargetDur, Animating.SampleRate);
 				}
 				State.CurrentFrame0 = State.StartFrame0;
 				break;
 			case EAnimState::Attacking:
-				CurrentAnimData = GetAnimDataFromSlotIndex(Animation.AnimData.AttackAnimData, Animating.SelectedAttackAnimIndex);
+				CurrentAnimData = GetFogAnimDataFromSlotIndex(Animation.AnimData.AttackAnimData, Animating.SelectedAttackAnimIndex);
 				State.Index0 = static_cast<uint8>(CurrentAnimData.X);
 				State.StartFrame0 = static_cast<uint16>(CurrentAnimData.Z);
 				State.EndFrame0 = static_cast<uint16>(CurrentAnimData.W);
 				State.bLoop0 = false;
 				{
 					float TargetDur = (Attack.bCanPlayAnim && Attack.bAnimAsDuration) ? CurrentAnimData.Y : Attack.DurationPerRound;
-					State.PlayRate0 = CalculatePlayRate(State.StartFrame0, State.EndFrame0, TargetDur, Animating.SampleRate);
+					State.PlayRate0 = CalculateFogPlayRate(State.StartFrame0, State.EndFrame0, TargetDur, Animating.SampleRate);
 				}
 				State.PlayRate0 *= AttackSpeedMultiplier;
 				State.CurrentFrame0 = State.StartFrame0;
 				break;
 			case EAnimState::Dying:
-				CurrentAnimData = GetAnimDataFromSlotIndex(Animation.AnimData.DeathAnimData, Animating.SelectedDeathAnimIndex);
+				CurrentAnimData = GetFogAnimDataFromSlotIndex(Animation.AnimData.DeathAnimData, Animating.SelectedDeathAnimIndex);
 				State.Index0 = static_cast<uint8>(CurrentAnimData.X);
 				State.StartFrame0 = static_cast<uint16>(CurrentAnimData.Z);
 				State.EndFrame0 = static_cast<uint16>(CurrentAnimData.W);
 				State.bLoop0 = false;
 				{
 					float TargetDur = (Death.bCanPlayAnim && Death.bAnimAsDuration) ? CurrentAnimData.Y : Death.AnimLength;
-					State.PlayRate0 = CalculatePlayRate(State.StartFrame0, State.EndFrame0, TargetDur, Animating.SampleRate);
+					State.PlayRate0 = CalculateFogPlayRate(State.StartFrame0, State.EndFrame0, TargetDur, Animating.SampleRate);
 				}
 				State.CurrentFrame0 = State.StartFrame0;
 				break;
@@ -3539,19 +3537,19 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel1(FPerLevelAnimStat
 
 void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel2(FPerLevelAnimState& State, const FAnimShared& Animation, const FAnimating& Animating, EAnimState CurrentState, bool bStateChanged, bool bIsFirstUpdate, float DeltaTime, const FMoving& Moving, const FAppear& Appear, const FAttack& Attack, const FHit& Hit, const FDeath& Death, float AttackSpeedMultiplier, bool& bOutReset1, bool& bOutReset2)
 {
-	FVector4f IdleData = GetAnimDataFromSlotIndex(Animation.AnimData.IdleAnimData, Animating.SelectedIdleAnimIndex);
+	FVector4f IdleData = GetFogAnimDataFromSlotIndex(Animation.AnimData.IdleAnimData, Animating.SelectedIdleAnimIndex);
 	State.Index0 = static_cast<uint8>(IdleData.X);
 	State.StartFrame0 = static_cast<uint16>(IdleData.Z);
 	State.EndFrame0 = static_cast<uint16>(IdleData.W);
 	State.bLoop0 = true;
-	State.PlayRate0 = CalculatePlayRate(State.StartFrame0, State.EndFrame0, IdleData.Y, Animating.SampleRate);
+	State.PlayRate0 = CalculateFogPlayRate(State.StartFrame0, State.EndFrame0, IdleData.Y, Animating.SampleRate);
 
-	FVector4f MoveData = GetAnimDataFromSlotIndex(Animation.AnimData.MoveAnimData, Animating.SelectedMoveAnimIndex);
+	FVector4f MoveData = GetFogAnimDataFromSlotIndex(Animation.AnimData.MoveAnimData, Animating.SelectedMoveAnimIndex);
 	int32 TargetIndex1 = MoveData.X;
 	float TargetStartFrame1 = Animating.MoveRandomStartFrame;
 	float TargetEndFrame1 = MoveData.W;
 	float TargetRealStartFrame1 = MoveData.Z;
-	float TargetPlayRate1 = CalculatePlayRate(TargetRealStartFrame1, TargetEndFrame1, MoveData.Y, Animating.SampleRate);
+	float TargetPlayRate1 = CalculateFogPlayRate(TargetRealStartFrame1, TargetEndFrame1, MoveData.Y, Animating.SampleRate);
 
 	bool TargetLoop1 = true;
 	bool bIsMontage = false;
@@ -3562,17 +3560,17 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel2(FPerLevelAnimStat
 	{
 		case EAnimState::Falling:
 			bIsMontage = true;
-			MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.FallAnimData, Animating.SelectedFallAnimIndex);
+			MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.FallAnimData, Animating.SelectedFallAnimIndex);
 			TargetIndex1 = MontageData.X;
 			TargetLoop1 = true;
 			TargetStartFrame1 = MontageData.Z;
 			TargetRealStartFrame1 = MontageData.Z;
 			TargetEndFrame1 = MontageData.W;
-			TargetPlayRate1 = CalculatePlayRate(TargetRealStartFrame1, TargetEndFrame1, MontageData.Y, Animating.SampleRate);
+			TargetPlayRate1 = CalculateFogPlayRate(TargetRealStartFrame1, TargetEndFrame1, MontageData.Y, Animating.SampleRate);
 			break;
 		case EAnimState::Appearing:
 			bIsMontage = true;
-			MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.AppearAnimData, Animating.SelectedAppearAnimIndex);
+			MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.AppearAnimData, Animating.SelectedAppearAnimIndex);
 			TargetIndex1 = MontageData.X;
 			TargetLoop1 = false;
 			TargetStartFrame1 = MontageData.Z;
@@ -3580,12 +3578,12 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel2(FPerLevelAnimStat
 			TargetEndFrame1 = MontageData.W;
 			{
 				float TargetDur = (Appear.bCanPlayAnim && Appear.bAnimAsDuration) ? MontageData.Y : Appear.Duration;
-				TargetPlayRate1 = CalculatePlayRate(TargetRealStartFrame1, TargetEndFrame1, TargetDur, Animating.SampleRate);
+				TargetPlayRate1 = CalculateFogPlayRate(TargetRealStartFrame1, TargetEndFrame1, TargetDur, Animating.SampleRate);
 			}
 			break;
 		case EAnimState::BeingHit:
 			bIsMontage = true;
-			MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.HitAnimData, Animating.SelectedHitAnimIndex);
+			MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.HitAnimData, Animating.SelectedHitAnimIndex);
 			TargetIndex1 = MontageData.X;
 			TargetLoop1 = false;
 			TargetStartFrame1 = MontageData.Z;
@@ -3593,12 +3591,12 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel2(FPerLevelAnimStat
 			TargetEndFrame1 = MontageData.W;
 			{
 				float TargetDur = (Hit.bPlayAnim && Hit.bAnimAsDuration) ? MontageData.Y : Hit.AnimLength;
-				TargetPlayRate1 = CalculatePlayRate(TargetRealStartFrame1, TargetEndFrame1, TargetDur, Animating.SampleRate);
+				TargetPlayRate1 = CalculateFogPlayRate(TargetRealStartFrame1, TargetEndFrame1, TargetDur, Animating.SampleRate);
 			}
 			break;
 		case EAnimState::Attacking:
 			bIsMontage = true;
-			MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.AttackAnimData, Animating.SelectedAttackAnimIndex);
+			MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.AttackAnimData, Animating.SelectedAttackAnimIndex);
 			TargetIndex1 = MontageData.X;
 			TargetLoop1 = false;
 			TargetStartFrame1 = MontageData.Z;
@@ -3606,13 +3604,13 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel2(FPerLevelAnimStat
 			TargetEndFrame1 = MontageData.W;
 			{
 				float TargetDur = (Attack.bCanPlayAnim && Attack.bAnimAsDuration) ? MontageData.Y : Attack.DurationPerRound;
-				TargetPlayRate1 = CalculatePlayRate(TargetRealStartFrame1, TargetEndFrame1, TargetDur, Animating.SampleRate);
+				TargetPlayRate1 = CalculateFogPlayRate(TargetRealStartFrame1, TargetEndFrame1, TargetDur, Animating.SampleRate);
 				TargetPlayRate1 *= AttackSpeedMultiplier;
 			}
 			break;
 		case EAnimState::Dying:
 			bIsMontage = true;
-			MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.DeathAnimData, Animating.SelectedDeathAnimIndex);
+			MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.DeathAnimData, Animating.SelectedDeathAnimIndex);
 			TargetIndex1 = MontageData.X;
 			TargetLoop1 = false;
 			TargetStartFrame1 = MontageData.Z;
@@ -3620,7 +3618,7 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel2(FPerLevelAnimStat
 			TargetEndFrame1 = MontageData.W;
 			{
 				float TargetDur = (Death.bCanPlayAnim && Death.bAnimAsDuration) ? MontageData.Y : Death.AnimLength;
-				TargetPlayRate1 = CalculatePlayRate(TargetRealStartFrame1, TargetEndFrame1, TargetDur, Animating.SampleRate);
+				TargetPlayRate1 = CalculateFogPlayRate(TargetRealStartFrame1, TargetEndFrame1, TargetDur, Animating.SampleRate);
 			}
 			break;
 		default: break;
@@ -3723,14 +3721,14 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel3(FPerLevelAnimStat
 {
 	float TargetLerp0 = 0.f;
 
-	FVector4f IdleData = GetAnimDataFromSlotIndex(Animation.AnimData.IdleAnimData, Animating.SelectedIdleAnimIndex);
-	FVector4f MoveData = GetAnimDataFromSlotIndex(Animation.AnimData.MoveAnimData, Animating.SelectedMoveAnimIndex);
+	FVector4f IdleData = GetFogAnimDataFromSlotIndex(Animation.AnimData.IdleAnimData, Animating.SelectedIdleAnimIndex);
+	FVector4f MoveData = GetFogAnimDataFromSlotIndex(Animation.AnimData.MoveAnimData, Animating.SelectedMoveAnimIndex);
 
 	if (CurrentState == EAnimState::Montage)
 	{
 		if (Animating.SelectedMontageAnimIndex != -1)
 		{
-			FVector4f MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.OtherAnimData, Animating.SelectedMontageAnimIndex);
+			FVector4f MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.OtherAnimData, Animating.SelectedMontageAnimIndex);
 			State.Index2 = static_cast<uint8>(MontageData.X);
 			State.bLoop2 = Animating.bMontageLooping;
 			State.StartFrame2 = static_cast<uint16>(MontageData.Z);
@@ -3769,16 +3767,16 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel3(FPerLevelAnimStat
 			switch (CurrentState)
 			{
 				case EAnimState::Falling:
-					MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.FallAnimData, Animating.SelectedFallAnimIndex);
+					MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.FallAnimData, Animating.SelectedFallAnimIndex);
 					State.Index2 = static_cast<uint8>(MontageData.X);
 					State.bLoop2 = true;
 					State.StartFrame2 = static_cast<uint16>(MontageData.Z);
 					State.EndFrame2 = static_cast<uint16>(MontageData.W);
 					State.CurrentFrame2 = State.StartFrame2;
-					State.PlayRate2 = CalculatePlayRate(State.StartFrame2, State.EndFrame2, MontageData.Y, Animating.SampleRate);
+					State.PlayRate2 = CalculateFogPlayRate(State.StartFrame2, State.EndFrame2, MontageData.Y, Animating.SampleRate);
 					break;
 				case EAnimState::Appearing:
-					MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.AppearAnimData, Animating.SelectedAppearAnimIndex);
+					MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.AppearAnimData, Animating.SelectedAppearAnimIndex);
 					State.Index2 = static_cast<uint8>(MontageData.X);
 					State.bLoop2 = false;
 					State.StartFrame2 = static_cast<uint16>(MontageData.Z);
@@ -3786,11 +3784,11 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel3(FPerLevelAnimStat
 					State.CurrentFrame2 = State.StartFrame2;
 					{
 						float TargetDur = (Appear.bCanPlayAnim && Appear.bAnimAsDuration) ? MontageData.Y : Appear.Duration;
-						State.PlayRate2 = CalculatePlayRate(State.StartFrame2, State.EndFrame2, TargetDur, Animating.SampleRate);
+						State.PlayRate2 = CalculateFogPlayRate(State.StartFrame2, State.EndFrame2, TargetDur, Animating.SampleRate);
 					}
 					break;
 				case EAnimState::BeingHit:
-					MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.HitAnimData, Animating.SelectedHitAnimIndex);
+					MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.HitAnimData, Animating.SelectedHitAnimIndex);
 					State.Index2 = static_cast<uint8>(MontageData.X);
 					State.bLoop2 = false;
 					State.StartFrame2 = static_cast<uint16>(MontageData.Z);
@@ -3798,11 +3796,11 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel3(FPerLevelAnimStat
 					State.CurrentFrame2 = State.StartFrame2;
 					{
 						float TargetDur = (Hit.bPlayAnim && Hit.bAnimAsDuration) ? MontageData.Y : Hit.AnimLength;
-						State.PlayRate2 = CalculatePlayRate(State.StartFrame2, State.EndFrame2, TargetDur, Animating.SampleRate);
+						State.PlayRate2 = CalculateFogPlayRate(State.StartFrame2, State.EndFrame2, TargetDur, Animating.SampleRate);
 					}
 					break;
 				case EAnimState::Attacking:
-					MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.AttackAnimData, Animating.SelectedAttackAnimIndex);
+					MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.AttackAnimData, Animating.SelectedAttackAnimIndex);
 					State.Index2 = static_cast<uint8>(MontageData.X);
 					State.bLoop2 = false;
 					State.StartFrame2 = static_cast<uint16>(MontageData.Z);
@@ -3810,12 +3808,12 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel3(FPerLevelAnimStat
 					State.CurrentFrame2 = State.StartFrame2;
 					{
 						float TargetDur = (Attack.bCanPlayAnim && Attack.bAnimAsDuration) ? MontageData.Y : Attack.DurationPerRound;
-						State.PlayRate2 = CalculatePlayRate(State.StartFrame2, State.EndFrame2, TargetDur, Animating.SampleRate);
+						State.PlayRate2 = CalculateFogPlayRate(State.StartFrame2, State.EndFrame2, TargetDur, Animating.SampleRate);
 						State.PlayRate2 = State.PlayRate2 * AttackSpeedMultiplier;
 					}
 					break;
 				case EAnimState::Dying:
-					MontageData = GetAnimDataFromSlotIndex(Animation.AnimData.DeathAnimData, Animating.SelectedDeathAnimIndex);
+					MontageData = GetFogAnimDataFromSlotIndex(Animation.AnimData.DeathAnimData, Animating.SelectedDeathAnimIndex);
 					State.Index2 = static_cast<uint8>(MontageData.X);
 					State.bLoop2 = false;
 					State.StartFrame2 = static_cast<uint16>(MontageData.Z);
@@ -3823,7 +3821,7 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel3(FPerLevelAnimStat
 					State.CurrentFrame2 = State.StartFrame2;
 					{
 						float TargetDur = (Death.bCanPlayAnim && Death.bAnimAsDuration) ? MontageData.Y : Death.AnimLength;
-						State.PlayRate2 = CalculatePlayRate(State.StartFrame2, State.EndFrame2, TargetDur, Animating.SampleRate);
+						State.PlayRate2 = CalculateFogPlayRate(State.StartFrame2, State.EndFrame2, TargetDur, Animating.SampleRate);
 					}
 					break;
 				default: break;
@@ -3846,7 +3844,7 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel3(FPerLevelAnimStat
 		bOutReset0 = true;
 	}
 	State.bLoop0 = true;
-	State.PlayRate0 = CalculatePlayRate(State.StartFrame0, State.EndFrame0, IdleData.Y, Animating.SampleRate);
+	State.PlayRate0 = CalculateFogPlayRate(State.StartFrame0, State.EndFrame0, IdleData.Y, Animating.SampleRate);
 
 	if (!State.bBaseLayerIsMontage)
 	{
@@ -3859,7 +3857,7 @@ void UMassBattleFogAgentRenderProcessor::UpdateAnimBlendLevel3(FPerLevelAnimStat
 			bOutReset1 = true;
 		}
 		State.bLoop1 = true;
-		State.PlayRate1 = CalculatePlayRate(State.StartFrame1, State.EndFrame1, MoveData.Y, Animating.SampleRate);
+		State.PlayRate1 = CalculateFogPlayRate(State.StartFrame1, State.EndFrame1, MoveData.Y, Animating.SampleRate);
 		if (bUseSingleAnimScaling) { State.PlayRate0 = State.PlayRate1; }
 	}
 
