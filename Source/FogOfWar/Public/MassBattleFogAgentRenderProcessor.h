@@ -58,6 +58,8 @@ struct FMassBattleFogRenderProxy
 	uint8 FogVisibilityState = 0;
 	bool bFriendlyTeam = false;
 	bool bSnapOnNextUpdate = true;
+	bool bCombinationResolved = false;
+	TArray<int32> RandomSlotCache;
 	/** Set only by a 3 Hz convergence pass; removal happens on a later pass. */
 	double PendingRemovalStartWorldTime = -1.0;
 };
@@ -191,21 +193,15 @@ private:
 	void DeactivateProxy(int32 ProxyId, UMassAPISubsystem* MassAPI = nullptr);
 	void ReleaseProxy(int32 ProxyId, UMassAPISubsystem* MassAPI = nullptr);
 	void QueueRendererClassLoad(const TSoftClassPtr<AMassBattleAgentRenderer>& RendererClass);
-	void RefreshActiveRenderWorkSet(
-		FMassExecutionContext& ProcessingContext,
-		UMassAPISubsystem& MassAPI,
-		UMassBattleAgentSubsystem& AgentSubsystem,
-		UMassBattleHashGridSubsystem& HashGrid,
-		UMassBattleFogRenderSubsystem& FogRenderSubsystem,
-		bool bCollectVisionSources,
-		bool bAllowRemoval,
-		double WorldTimeSeconds);
+	void RefreshActiveRenderWorkSet(FMassExecutionContext& ProcessingContext, UMassAPISubsystem& MassAPI, UMassBattleAgentSubsystem& AgentSubsystem, UMassBattleFogRenderSubsystem& FogRenderSubsystem, const bool bCollectVisionSources, const bool bAllowRemoval, const double WorldTimeSeconds);
 	void PrepareDenseRenderFrame(
 		UMassAPISubsystem& MassAPI,
 		UMassBattleSubsystem& MassBattle,
 		TArray<FMassEntityHandle>* OutActiveRenderEntities,
 		bool bForceDenseLayoutRebuild);
 	static void SetBatchFrameCount(FAgentRenderBatchData& Data, int32 Count);
+	void WriteFogGroupSlotIndices(FAgentRenderBatchData& Data, const FVisualizing& Rendering, int32 InstanceId,
+		FMassBattleFogRenderProxy& Proxy, const FVisualize& Visualize, int32 AgentUniqueID);
 
 	void IdleCheck(AMassBattleAgentRenderer* RendererActor, float DeltaTime);
 

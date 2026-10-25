@@ -102,9 +102,54 @@ namespace UE::FogOfWar::Private
 #include "Async/ParallelFor.h"
 #include "Algo/Sort.h"
 #include "Containers/Queue.h"
+#include "Engine/TextureRenderTarget2D.h"
 
 namespace UE::FogOfWar::Private
 {
+	FMassBattleBoneInstanceState MakeBoneState(
+		const FVisualizing& Rendering,
+		const FPerLevelAnimState& Blend,
+		const FVector4f* SnapshotDynamicParams = nullptr)
+	{
+		FMassBattleBoneInstanceState State;
+		uint32 Flags = Rendering.CurrentRepresentation != ERepresentationMode::Sprite ? 16u : 0u;
+		if (SnapshotDynamicParams)
+		{
+			uint32 Frames01;
+			uint32 Frame2AndLerps;
+			FMemory::Memcpy(&Frames01, &SnapshotDynamicParams->X, sizeof(Frames01));
+			FMemory::Memcpy(&Frame2AndLerps, &SnapshotDynamicParams->Y, sizeof(Frame2AndLerps));
+			const float Frame0 = static_cast<float>(Frames01 & 0xffffu);
+			const float Frame1 = static_cast<float>(Frames01 >> 16);
+			const float Frame2 = static_cast<float>(Frame2AndLerps >> 16);
+			State.Track0 = FVector4f(Frame0, 0.f, Frame0, Frame0);
+			State.Track1 = FVector4f(Frame1, 0.f, Frame1, Frame1);
+			State.Track2 = FVector4f(Frame2, 0.f, Frame2, Frame2);
+			State.Blend = FVector4f(
+				static_cast<float>((Frame2AndLerps >> 8) & 0xffu) / 255.f,
+				static_cast<float>(Frame2AndLerps & 0xffu) / 255.f, 0.f, 0.f);
+			Flags |= 8u;
+		}
+		else
+		{
+			const float SampleRate = static_cast<float>(Rendering.CachedSampleRate);
+			State.Track0 = FVector4f(Blend.CurrentFrame0, Rendering.CachedPlayRate0 * SampleRate,
+				Rendering.CachedStartFrame0, Rendering.CachedEndFrame0);
+			State.Track1 = FVector4f(Blend.CurrentFrame1, Rendering.CachedPlayRate1 * SampleRate,
+				Rendering.CachedStartFrame1, Rendering.CachedEndFrame1);
+			State.Track2 = FVector4f(Blend.CurrentFrame2, Rendering.CachedPlayRate2 * SampleRate,
+				Rendering.CachedStartFrame2, Rendering.CachedEndFrame2);
+			State.Blend = FVector4f(static_cast<float>(Blend.Lerp0) / 255.f,
+				static_cast<float>(Blend.Lerp1) / 255.f, 0.f, 0.f);
+			Flags |= (Rendering.CachedLoop0 ? 1u : 0u)
+				| (Rendering.CachedLoop1 ? 2u : 0u)
+				| (Rendering.CachedLoop2 ? 4u : 0u)
+				| (Rendering.bNoFrameExtrap ? 8u : 0u);
+		}
+		FMemory::Memcpy(&State.Blend.Z, &Flags, sizeof(Flags));
+		return State;
+	}
+
 	FORCEINLINE FVector ResolveMeshPivotLocation(
 		const FVector& EntityLocation,
 		const FRotating& Rotating,
@@ -878,6 +923,33 @@ void UMassBattleFogAgentRenderProcessor::SetBatchFrameCount(
 	Data.RelLocArray.SetNumUninitialized(SafeCount, EAllowShrinking::No);
 	Data.RelRotArray.SetNumUninitialized(SafeCount, EAllowShrinking::No);
 	Data.RelScaleArray.SetNumUninitialized(SafeCount, EAllowShrinking::No);
+	Data.BoneStateArray.SetNum(SafeCount, EAllowShrinking::No);
+	Data.TokenFlipUntilFrameArray.SetNumZeroed(SafeCount, EAllowShrinking::No);
+	Data.RandomSlotCache.SetNumZeroed(SafeCount * Data.NumGroupSlots, EAllowShrinking::No);
+	for (TArray<int32>& SlotArray : Data.GroupSlotIdxArrays)
+	{
+		SlotArray.SetNumZeroed(SafeCount, EAllowShrinking::No);
+	}
+}
+
+void UMassBattleFogAgentRenderProcessor::WriteFogGroupSlotIndices(
+	FAgentRenderBatchData& Data, const FVisualizing& Rendering, const int32 InstanceId,
+	FMassBattleFogRenderProxy& Proxy, const FVisualize& Visualize, const int32 AgentUniqueID)
+{
+	if (Data.NumGroupSlots <= 0 || !Data.bUseGroupSlotArrays || Data.SlotCombinationMap.IsEmpty())
+	{
+		return;
+	}
+	const int32 Count = Data.NumGroupSlots;
+	const int32 Offset = InstanceId * Count;
+	Proxy.RandomSlotCache.SetNumZeroed(Count);
+	if (!Data.RandomSlotCache.IsValidIndex(Offset + Count - 1))
+	{
+		Data.RandomSlotCache.SetNumZeroed(Offset + Count, EAllowShrinking::No);
+	}
+	FMemory::Memcpy(Data.RandomSlotCache.GetData() + Offset, Proxy.RandomSlotCache.GetData(), Count * sizeof(int32));
+	Super::WriteGroupSlotIndices(Data, Rendering, InstanceId, &Visualize, AgentUniqueID);
+	FMemory::Memcpy(Proxy.RandomSlotCache.GetData(), Data.RandomSlotCache.GetData() + Offset, Count * sizeof(int32));
 }
 
 void UMassBattleFogAgentRenderProcessor::PrepareDenseRenderFrame(
@@ -1253,7 +1325,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			checkSlow(ProxyIdByEntityIndex.IsValidIndex(Entity.Index));
 			const int32 FogProxyId = ProxyIdByEntityIndex[Entity.Index];
 			checkSlow(ProxyPool.IsValidIndex(FogProxyId));
-			const FMassBattleFogRenderProxy& FogProxy = ProxyPool[FogProxyId];
+			FMassBattleFogRenderProxy& FogProxy = ProxyPool[FogProxyId];
 			checkSlow(FogProxy.Entity == Entity);
 
 			// This query is reached only through the final camera-local work set.
@@ -1702,6 +1774,11 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				continue;
 			}
 			FAgentRenderBatchData& Data = *DataPtr;
+			if (!FogProxy.bCombinationResolved)
+			{
+				Rendering.CombinationIndex = ResolveCombinationIndex(RenderList[i], DeterminismList[i].UniqueID, Data.NumCombinations);
+				FogProxy.bCombinationResolved = true;
+			}
 
 			if (bUseRememberedSnapshot)
 			{
@@ -1732,6 +1809,12 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				Data.DynamicParams0_Array[InstanceId] = FogLastSeen->SnapshotDynamicParams0;
 				Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array[InstanceId] = FogLastSeen->SnapshotHealthBar;
 				Data.CurrentLODArray[InstanceId] = FogLastSeen->SnapshotLOD;
+				WriteFogGroupSlotIndices(Data, Rendering, InstanceId, FogProxy, RenderList[i], DeterminismList[i].UniqueID);
+				if (Data.bBonePipelineEnabled)
+				{
+					Data.BoneStateArray[InstanceId] = UE::FogOfWar::Private::MakeBoneState(
+						Rendering, Animating.AnimBlendResult, &FogLastSeen->SnapshotDynamicParams0);
+				}
 				Data.StyleArray[InstanceId] = FogLastSeen->SnapshotStyle;
 				Data.VelocityArray[InstanceId] = FVector3f::ZeroVector;
 				Data.AngVelArray[InstanceId] = FVector3f::ZeroVector;
@@ -2124,7 +2207,8 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			}
 			Data.DynamicParams0_Array[InstanceId] = DynamicParams0;
 			Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array[InstanceId] = FVector3f(FinalHBOpacity, FinalHBCurrentRatio, FinalHBTargetRatio);
-			Data.CurrentLODArray[InstanceId] = Rendering.CurrentLOD;
+			Data.CurrentLODArray[InstanceId] = MakeMeshIndex(Rendering, Data.NumCombinations);
+			WriteFogGroupSlotIndices(Data, Rendering, InstanceId, FogProxy, RenderList[i], DeterminismList[i].UniqueID);
 			Data.StyleArray[InstanceId] = StyleTypeList[i].Index;
 			Data.VelocityArray[InstanceId] = Rendering.CachedVelocity;
 			Data.AngVelArray[InstanceId] = Rendering.CachedAngularVelocity;
@@ -2152,6 +2236,10 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 					Rendering.CachedLoop1,
 					Rendering.CachedLoop2,
 					Rendering.bNoFrameExtrap);
+			if (Data.bBonePipelineEnabled)
+			{
+				Data.BoneStateArray[InstanceId] = UE::FogOfWar::Private::MakeBoneState(Rendering, Animating.AnimBlendResult);
+			}
 
 			if (bReturningFromRememberedSnapshot)
 			{
@@ -2168,7 +2256,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				FogLastSeen->SnapshotScale = FinalScale;
 				FogLastSeen->SnapshotDynamicParams0 = DynamicParams0;
 				FogLastSeen->SnapshotHealthBar = FVector3f(FinalHBOpacity, FinalHBCurrentRatio, FinalHBTargetRatio);
-				FogLastSeen->SnapshotLOD = Rendering.CurrentLOD;
+				FogLastSeen->SnapshotLOD = MakeMeshIndex(Rendering, Data.NumCombinations);
 				FogLastSeen->SnapshotStyle = StyleTypeList[i].Index;
 			}
 		}
@@ -2500,7 +2588,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			checkSlow(ProxyIdByEntityIndex.IsValidIndex(EntityToRegister.Index));
 			const int32 RegisterProxyId = ProxyIdByEntityIndex[EntityToRegister.Index];
 			checkSlow(ProxyPool.IsValidIndex(RegisterProxyId));
-			const FMassBattleFogRenderProxy& RegisterProxy = ProxyPool[RegisterProxyId];
+			FMassBattleFogRenderProxy& RegisterProxy = ProxyPool[RegisterProxyId];
 			checkSlow(RegisterProxy.Entity == EntityToRegister);
 			const uint8 RegistrationFogState = RegisterProxy.FogVisibilityState;
 			const bool bRegisterRememberedSnapshot = RegisterVisibilityPolicy
@@ -2567,6 +2655,11 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				continue;
 			}
 			auto& Data = *BatchData;
+			if (!RegisterProxy.bCombinationResolved)
+			{
+				Rendering.CombinationIndex = ResolveCombinationIndex(Render, Determinism.UniqueID, Data.NumCombinations);
+				RegisterProxy.bCombinationResolved = true;
+			}
 			int32 NewInstanceId = INDEX_NONE;
 			if (const int32* ExistingBatchIndex = StableBatchIndices.Find(&Data);
 				ExistingBatchIndex
@@ -2653,7 +2746,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				: FVector3f(HealthBar.Opacity, HealthBar.CurrentRatio, HealthBar.TargetRatio);
 			const int32 SlotLOD = bRegisterRememberedSnapshot
 				? RegisterLastSeen->SnapshotLOD
-				: Rendering.CurrentLOD;
+				: MakeMeshIndex(Rendering, Data.NumCombinations);
 			const int32 SlotStyle = bRegisterRememberedSnapshot
 				? RegisterLastSeen->SnapshotStyle
 				: StyleType.Index;
@@ -2676,6 +2769,8 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				Data.AnimTracksA.AddDefaulted();
 				Data.AnimTracksB.AddDefaulted();
 				Data.UniqueIDArray.AddDefaulted();
+				Data.BoneStateArray.AddDefaulted();
+				Data.TokenFlipUntilFrameArray.AddDefaulted();
 				Data.RelLocArray.AddDefaulted();
 				Data.RelRotArray.AddDefaulted();
 				Data.RelScaleArray.AddDefaulted();
@@ -2729,6 +2824,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array[NewInstanceId] =
 				SlotHealthBar;
 			Data.CurrentLODArray[NewInstanceId] = SlotLOD;
+			WriteFogGroupSlotIndices(Data, Rendering, NewInstanceId, RegisterProxy, Render, Determinism.UniqueID);
 			Data.StyleArray[NewInstanceId] = SlotStyle;
 			Data.VelocityArray[NewInstanceId] =
 				bRegisterRememberedSnapshot
@@ -2813,6 +2909,12 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 					Rendering.CachedLoop2,
 					bRegisterRememberedSnapshot
 						|| Rendering.bNoFrameExtrap);
+			if (Data.bBonePipelineEnabled)
+			{
+				Data.BoneStateArray[NewInstanceId] = UE::FogOfWar::Private::MakeBoneState(
+					Rendering, Animating.AnimBlendResult,
+					bRegisterRememberedSnapshot ? &RegisterLastSeen->SnapshotDynamicParams0 : nullptr);
+			}
 
 			// Initialize MatFX state
 			Rendering.TargetIceFx = Animating.IceFx;
@@ -3020,6 +3122,11 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayVector(NiagaraSystem, FName("HealthBar_Opacity_CurrentRatio_TargetRatio_Array"), Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array);
 			UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayBool(NiagaraSystem, FName("IsHidden_Array"), Data.IsHiddenArray);
 			if (Data.bUseMeshIndexArray) UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayInt32(NiagaraSystem, FName("MeshIndex_Array"), Data.CurrentLODArray);
+			for (int32 SlotIndex = 0; SlotIndex < Data.NumGroupSlots && SlotIndex < Data.GroupSlotIdxArrays.Num(); ++SlotIndex)
+			{
+				UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayInt32(NiagaraSystem,
+					FName(*FString::Printf(TEXT("GroupIdxArray_%d"), SlotIndex)), Data.GroupSlotIdxArrays[SlotIndex]);
+			}
 
 			if (Data.bUsePositionArray)UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayPosition(NiagaraSystem, FName("PositionArray"), Data.LocationArray);
 			if (Data.bUseStyleArray) UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayInt32(NiagaraSystem, FName("StyleArray"), Data.StyleArray);
@@ -3103,6 +3210,17 @@ void UMassBattleFogAgentRenderProcessor::IdleCheck(AMassBattleAgentRenderer* Ren
 				{
 					BatchData.SpawnedNiagaraSystem->DestroyComponent();
 				}
+				if (BatchData.BonePosRT) BatchData.BonePosRT->RemoveFromRoot();
+				if (BatchData.BoneRotRT) BatchData.BoneRotRT->RemoveFromRoot();
+				if (BatchData.BonePosRT_Prev) BatchData.BonePosRT_Prev->RemoveFromRoot();
+				if (BatchData.BoneRotRT_Prev) BatchData.BoneRotRT_Prev->RemoveFromRoot();
+				for (FBoneStreamRuntime& Stream : BatchData.ExtraBoneStreams)
+				{
+					if (Stream.BonePosRT) Stream.BonePosRT->RemoveFromRoot();
+					if (Stream.BoneRotRT) Stream.BoneRotRT->RemoveFromRoot();
+					if (Stream.BonePosRT_Prev) Stream.BonePosRT_Prev->RemoveFromRoot();
+					if (Stream.BoneRotRT_Prev) Stream.BoneRotRT_Prev->RemoveFromRoot();
+				}
 				BatchIt.RemoveCurrent();
 			}
 		}
@@ -3125,92 +3243,7 @@ int32 UMassBattleFogAgentRenderProcessor::AddRenderBatch(AMassBattleAgentRendere
 	{
 		return INDEX_NONE;
 	}
-	const int32 NewBatchId = RendererActor->NextRenderBatchId++;
-	auto& RenderBatches = RendererActor->SpawnedRenderBatches;
-	FAgentRenderBatchData& NewData = RenderBatches.Emplace(NewBatchId);
-	NewData.Reserve(RendererActor->RenderBatchSize);
-
-	auto System = UNiagaraFunctionLibrary::SpawnSystemAtLocation(GetWorld(), RendererActor->NiagaraSystemAsset, RendererActor->GetActorLocation(), FRotator::ZeroRotator, FVector(1), false, true, ENCPoolMethod::None, true);
-	if (!IsValid(System))
-	{
-		RenderBatches.Remove(NewBatchId);
-		static bool bLoggedMissingNiagaraComponent = false;
-		if (!bLoggedMissingNiagaraComponent)
-		{
-			bLoggedMissingNiagaraComponent = true;
-			UE_LOG(LogTemp, Warning,
-				TEXT("FogOfWar: Niagara renderer component was unavailable; Mass simulation will continue without particle batches (expected with -nullrhi)."));
-		}
-		return INDEX_NONE;
-	}
-	System->SetVariableStaticMesh(TEXT("AgentMesh"), RendererActor->AgentMesh);
-	System->SetVariableInt(FName("SubType"), RendererActor->SubType.Index);
-	System->SetCastShadow(true);
-
-	// Keep the external Fog renderer on the same Niagara input ABI as the
-	// current MassBattle Net renderer. Every array remains capability-gated so
-	// legacy Niagara systems continue to use the world-transform model.
-	TArray<FNiagaraVariable> UserVars;
-	System->GetOverrideParameters().GetParameters(UserVars);
-	for (const FNiagaraVariable& Var : UserVars)
-	{
-		if (Var.GetName() == FName("User.PositionArray"))
-		{
-			NewData.bUsePositionArray = true;
-		}
-		else if (Var.GetName() == FName("User.StyleArray"))
-		{
-			NewData.bUseStyleArray = true;
-		}
-		else if (Var.GetName() == FName("User.VelocityArray"))
-		{
-			NewData.bUseVelocityArray = true;
-		}
-		else if (Var.GetName() == FName("User.AngVelArray"))
-		{
-			NewData.bUseAngVelArray = true;
-		}
-		else if (Var.GetName() == FName("User.InterpParamsArray"))
-		{
-			NewData.bUseInterpParamsArray = true;
-		}
-		else if (Var.GetName() == FName("User.AnimTracksA"))
-		{
-			NewData.bUseAnimTracksA = true;
-		}
-		else if (Var.GetName() == FName("User.AnimTracksB"))
-		{
-			NewData.bUseAnimTracksB = true;
-		}
-		else if (Var.GetName() == FName("User.UniqueIDArray"))
-		{
-			NewData.bUseUniqueIDArray = true;
-		}
-		else if (Var.GetName() == FName("User.RelLocArray"))
-		{
-			NewData.bUseRelLocArray = true;
-		}
-		else if (Var.GetName() == FName("User.RelRotArray"))
-		{
-			NewData.bUseRelRotArray = true;
-		}
-		else if (Var.GetName() == FName("User.RelScaleArray"))
-		{
-			NewData.bUseRelScaleArray = true;
-		}
-		else if (Var.GetName() == FName("User.MeshIndex_Array"))
-		{
-			NewData.bUseMeshIndexArray = true;
-		}
-	}
-	NewData.bNewPredictionModel =
-		NewData.bUseRelLocArray
-		|| NewData.bUseRelRotArray
-		|| NewData.bUseRelScaleArray;
-
-	NewData.SpawnedNiagaraSystem = System;
-
-	return NewBatchId;
+	return Super::AddRenderBatch(RendererActor);
 }
 
 // ------------------------------------------------------------------------------------------------
