@@ -90,7 +90,7 @@ namespace UE::FogOfWar::Private
 #include "Engine/StreamableManager.h"
 
 // Niagara / Render
-#include "Renderers/MassBattleAgentRenderer.h"
+#include "Rendering/MassBattleAgentRenderer.h"
 #include "NiagaraComponent.h"
 #include "NiagaraDataInterfaceArrayFunctionLibrary.h"
 #include "NiagaraFunctionLibrary.h"
@@ -574,7 +574,7 @@ void UMassBattleFogAgentRenderProcessor::RefreshActiveRenderWorkSet(
 	FMassExecutionContext& ProcessingContext,
 	UMassAPISubsystem& MassAPI,
 	UMassBattleAgentSubsystem& AgentSubsystem,
-	UMassBattleHashGridSubsystem& HashGrid,
+	
 	UMassBattleFogRenderSubsystem& FogRenderSubsystem,
 	const bool bCollectVisionSources,
 	const bool bAllowRemoval,
@@ -592,24 +592,7 @@ void UMassBattleFogAgentRenderProcessor::RefreshActiveRenderWorkSet(
 		}
 	}
 
-	FVector2D QueryMin = FogRenderSubsystem.GetRenderCullWorldMin();
-	FVector2D QueryMax = FogRenderSubsystem.GetRenderCullWorldMax();
-	if (bCollectVisionSources)
-	{
-		const FVector2D VisionMin = FogRenderSubsystem.GetVisionCollectionWorldMin();
-		const FVector2D VisionMax = FogRenderSubsystem.GetVisionCollectionWorldMax();
-		QueryMin.X = FMath::Min(QueryMin.X, VisionMin.X);
-		QueryMin.Y = FMath::Min(QueryMin.Y, VisionMin.Y);
-		QueryMax.X = FMath::Max(QueryMax.X, VisionMax.X);
-		QueryMax.Y = FMath::Max(QueryMax.Y, VisionMax.Y);
-	}
-
-	FIntVector MinCoord = HashGrid.AgentLocationToCoord(FVector(QueryMin.X, QueryMin.Y, 0.0));
-	FIntVector MaxCoord = HashGrid.AgentLocationToCoord(FVector(QueryMax.X, QueryMax.Y, 0.0));
-	MinCoord.Z = 0;
-	MaxCoord.Z = 0;
-	if (MinCoord.X > MaxCoord.X) Swap(MinCoord.X, MaxCoord.X);
-	if (MinCoord.Y > MaxCoord.Y) Swap(MinCoord.Y, MaxCoord.Y);
+	
 
 	int32 OccupiedCellVisits = 0;
 	int32 SpatialCandidateVisits = 0;
@@ -617,12 +600,13 @@ void UMassBattleFogAgentRenderProcessor::RefreshActiveRenderWorkSet(
 	int32 VisibleCandidates = 0;
 	int32 VisionGatherCandidateVisits = 0;
 	const bool bPrimeRendererClasses = !bRenderWorkSetInitialized;
-	if (bCollectVisionSources)
+	
 	{
 		// Source generation already needs a world-scale pass. Walking the HashGrid
 		// and then resolving 20-30k fragments by handle is strictly extra work in
 		// that case. One narrow Mass query keeps the reads contiguous and produces
 		// both the next source snapshot and the final camera/fog render set.
+		TRACE_CPUPROFILER_EVENT_SCOPE(FogOfWar_RefreshActiveRenderWorkSet_ChunkQuery);
 		VisibilityWorkSetQuery.ForEachEntityChunk(
 			ProcessingContext,
 			[&](FMassExecutionContext& VisibilityContext)
@@ -665,7 +649,8 @@ void UMassBattleFogAgentRenderProcessor::RefreshActiveRenderWorkSet(
 					const FVector& Location = LocatingList[Index].Location;
 					const int32 TeamIndex = TeamList[Index].index;
 					const bool bFriendly = FogRenderSubsystem.IsFriendlyTeam(TeamIndex);
-					if (FogRenderSubsystem.ShouldCollectVisionSource(Location))
+					if ( bCollectVisionSources
+											&& FogRenderSubsystem.ShouldCollectVisionSource(Location))
 					{
 						++VisionGatherCandidateVisits;
 						if (bFriendly && bProvidesVision)
@@ -742,12 +727,10 @@ void UMassBattleFogAgentRenderProcessor::RefreshActiveRenderWorkSet(
 					{
 						continue;
 					}
-					QueueRendererClassLoad(RenderList[Index].RendererClass);
-
-					const int32 ProxyId = FindOrCreateProxy(
-						MassAPI,
-						Entity,
-						SubTypeList[Index].Index);
+					const int32 ProxyId = ExistingActiveProxy
+						&& ExistingActiveProxy->SubType == SubTypeList[Index].Index
+						? ProxyIdByEntityIndex[Entity.Index]
+						: FindOrCreateProxy(MassAPI, Entity, SubTypeList[Index].Index);
 					if (!ProxyPool.IsValidIndex(ProxyId))
 					{
 						continue;
@@ -759,188 +742,17 @@ void UMassBattleFogAgentRenderProcessor::RefreshActiveRenderWorkSet(
 					Proxy.PendingRemovalStartWorldTime = -1.0;
 					Proxy.LastVisitedEpoch = VisibilityEpoch;
 					Proxy.LastVisibleEpoch = VisibilityEpoch;
-					ActivateProxy(ProxyId);
+					if (Proxy.ActiveListIndex == INDEX_NONE)
+					{
+						QueueRendererClassLoad(RenderList[Index].RendererClass);
+						ActivateProxy(ProxyId);
+					}
 					++VisibleCandidates;
 				}
 			});
 	}
-	else
-	{
-		TSet<FMassEntityHandle> SeenMultiCellEntities;
-		HashGrid.ForEachOccupiedAgentCellInRange(
-		MinCoord,
-		MaxCoord,
-		[&](const FHashGridAgentCell& Cell)
-		{
-			++OccupiedCellVisits;
-			for (const FAgentGridData& GridData : Cell.Agents)
-			{
-				++SpatialCandidateVisits;
-				const FMassEntityHandle Entity = GridData.EntityHandle;
-				bool bAlreadySeenMultiCell = false;
-				if (GridData.bMultiCell)
-				{
-					SeenMultiCellEntities.Add(Entity, &bAlreadySeenMultiCell);
-				}
-				if (bAlreadySeenMultiCell)
-				{
-					continue;
-				}
-				if (!MassAPI.IsValid(Entity))
-				{
-					continue;
-				}
 
-				// HashGrid already stores the position and velocity in one cache-line.
-				// Use them here instead of performing random FLocating/FMoving lookups.
-				const FVector GridLocation = Cell.CellLocation + GridData.GetRelativeLocation();
-				const bool bInsideRenderWindow = FogRenderSubsystem.IsInsideRenderWindow(GridLocation);
-				const bool bInsideVisionCollection = bCollectVisionSources
-					&& FogRenderSubsystem.ShouldCollectVisionSource(GridLocation);
-				if (!bInsideRenderWindow && !bInsideVisionCollection)
-				{
-					continue;
-				}
-				if (!bAllowRemoval
-					&& ProxyIdByEntityIndex.IsValidIndex(Entity.Index))
-				{
-					const int32 ExistingProxyId = ProxyIdByEntityIndex[Entity.Index];
-					if (ProxyPool.IsValidIndex(ExistingProxyId))
-					{
-						const FMassBattleFogRenderProxy& ExistingProxy = ProxyPool[ExistingProxyId];
-						if (ExistingProxy.Entity == Entity
-							&& ExistingProxy.ActiveListIndex != INDEX_NONE
-							&& ExistingProxy.PendingRemovalStartWorldTime < 0.0)
-						{
-							continue;
-						}
-					}
-				}
-
-				const FTeam* Team = MassAPI.GetFragmentPtr<FTeam>(Entity);
-				if (!Team)
-				{
-					continue;
-				}
-				const bool bFriendly = FogRenderSubsystem.IsFriendlyTeam(Team->index);
-				const FMassBattleFogVisionSourceFragment* FogPolicy = nullptr;
-				if (bInsideVisionCollection)
-				{
-					++VisionGatherCandidateVisits;
-					if (bFriendly)
-					{
-						FogPolicy = MassAPI.GetConstSharedFragmentPtr<FMassBattleFogVisionSourceFragment>(Entity);
-						if (!FogPolicy || FogPolicy->bProvidesVision)
-						{
-							VisionSourceQueue.GetThreadBuffer().Add(FVector4f(
-								static_cast<float>(GridLocation.X),
-								static_cast<float>(GridLocation.Y),
-								static_cast<float>(GridData.CurrentVelX),
-								static_cast<float>(GridData.CurrentVelY)));
-							VisionSourceEntityQueue.GetThreadBuffer().Add(Entity);
-						}
-					}
-				}
-				if (!bInsideRenderWindow)
-				{
-					continue;
-				}
-				const FEntityFlagFragment* Flags = nullptr;
-				bool bAttackRevealed = false;
-				if (!bFriendly)
-				{
-					if (GridData.bIsAttacker)
-					{
-						Flags = MassAPI.GetFragmentPtr<FEntityFlagFragment>(Entity);
-						const FAttacking* Attacking = MassAPI.GetFragmentPtr<FAttacking>(Entity);
-						bAttackRevealed = Flags && Attacking
-							&& Flags->HasFlag(AttackingFlag)
-							&& UE::FogOfWar::Private::IsAttackRevealState(Attacking->State);
-					}
-					bAttackRevealed = bAttackRevealed
-						|| FogRenderSubsystem.IsAttackRevealActive(Entity);
-				}
-				++FogVisibilityTests;
-				uint8 VisibilityState = FogRenderSubsystem.GetUnitVisibilityState(
-					Team->index,
-					GridLocation,
-					bAttackRevealed);
-
-				// Policy data cannot change an already final state-2/3 decision. Read it
-				// only for a unit that the camera + terrain mask would otherwise reject.
-				if (VisibilityState < 2u)
-				{
-					if (!FogPolicy)
-					{
-						FogPolicy = MassAPI.GetConstSharedFragmentPtr<FMassBattleFogVisionSourceFragment>(Entity);
-					}
-					const EMassBattleFogVisibilityPolicy VisibilityPolicy = FogPolicy
-						? FogPolicy->VisibilityPolicy
-						: EMassBattleFogVisibilityPolicy::Standard;
-					if (VisibilityPolicy == EMassBattleFogVisibilityPolicy::AlwaysFogVisible)
-					{
-						VisibilityState = 2u;
-					}
-					else if (VisibilityPolicy == EMassBattleFogVisibilityPolicy::RememberLastSeen)
-					{
-						const FMassBattleFogLastSeenFragment* LastSeen =
-							MassAPI.GetFragmentPtr<FMassBattleFogLastSeenFragment>(Entity);
-						if (LastSeen && LastSeen->bHasSnapshot
-							&& FogRenderSubsystem.IsInsideRenderWindow(LastSeen->SnapshotLocation))
-						{
-							VisibilityState = 2u;
-						}
-					}
-				}
-
-				if (VisibilityState < 2u)
-				{
-					continue;
-				}
-
-				// Expensive presentation fragments are touched only after the final
-				// camera + fog decision. Hidden units stop above this line.
-				if (!Flags)
-				{
-					Flags = MassAPI.GetFragmentPtr<FEntityFlagFragment>(Entity);
-				}
-				if (!Flags || !Flags->HasFlag(ActivatedFlag))
-				{
-					continue;
-				}
-				const FVisualize* Render = MassAPI.GetFragmentPtr<FVisualize>(Entity);
-				if (!Render || !Render->bEnable)
-				{
-					continue;
-				}
-				QueueRendererClassLoad(Render->RendererClass);
-				const FSubType* SubType = MassAPI.GetFragmentPtr<FSubType>(Entity);
-				if (!SubType)
-				{
-					continue;
-				}
-
-				const int32 ProxyId = FindOrCreateProxy(MassAPI, Entity, SubType->Index);
-				if (!ProxyPool.IsValidIndex(ProxyId))
-				{
-					continue;
-				}
-
-				FMassBattleFogRenderProxy& Proxy = ProxyPool[ProxyId];
-				Proxy.FogVisibilityState = VisibilityState;
-				Proxy.bFriendlyTeam = bFriendly;
-				Proxy.PendingRemovalStartWorldTime = -1.0;
-				if (Proxy.LastVisitedEpoch == VisibilityEpoch)
-				{
-					continue;
-				}
-				Proxy.LastVisitedEpoch = VisibilityEpoch;
-				Proxy.LastVisibleEpoch = VisibilityEpoch;
-				ActivateProxy(ProxyId);
-				++VisibleCandidates;
-			}
-			});
-	}
+	TRACE_CPUPROFILER_EVENT_SCOPE(FogOfWar_RefreshActiveRenderWorkSet_Tail);
 
 	// Admission runs at the fresh mask rate, while removals converge at 3 Hz.
 	// Only a convergence pass scans the previous Active set.
@@ -1271,7 +1083,6 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 	auto& MA = UMassAPISubsystem::GetRef(this);
 
 	auto& MS = UMassBattleAgentSubsystem::GetRef(this);
-	auto& HashGrid = UMassBattleHashGridSubsystem::GetRef(this);
 	const bool bRenderRevisionChanged = !bRenderWorkSetInitialized
 		|| LastRenderWorkSetRevision != FogRenderSubsystem->GetRenderWorkSetRevision();
 	const float VisibilityConvergenceRateHz =
@@ -1313,6 +1124,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 		ECsvCustomStatOp::Set);
 	if (bRefreshRenderWorkSet)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(FogAgentWorkSetRefresh);
 		FogRenderSubsystem->PruneExpiredAttackReveals(FogWorldTimeSeconds);
 		// One union scan when both logical-source collection and presentation
 		// refresh are due. Never traverse the overlapping HashGrid window twice.
@@ -1320,7 +1132,6 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			Context,
 			MA,
 			MS,
-			HashGrid,
 			*FogRenderSubsystem,
 			bCollectVisionSources,
 			bFullWorkSetConvergence,
@@ -1370,23 +1181,6 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 
 	TArray<FAgentRenderBatchData*> AllRenderBatches;
 	TMap<FAgentRenderBatchData*, int32> StableBatchIndices;
-
-	if (bIsSimTick)
-	{
-		for (TPair<int32, TObjectPtr<AMassBattleAgentRenderer>>& Pair : MB.AgentRenderers)
-		{
-			if (!IsValid(Pair.Value))
-			{
-				continue;
-			}
-			for (auto& BatchPair : Pair.Value->SpawnedRenderBatches)
-			{
-				FAgentRenderBatchData* BatchData = &BatchPair.Value;
-				const int32 BatchIndex = AllRenderBatches.Add(BatchData);
-				StableBatchIndices.Add(BatchData, BatchIndex);
-			}
-		}
-	}
 
 	auto ProcessAgentChunk = [&, this](FMassExecutionContext& Context)
 	{
@@ -2391,14 +2185,16 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 	};
 
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(FogAgentEntityRenderUpdate);
 		if (!ActiveRenderCollections.IsEmpty())
 		{
-			if constexpr (MBParallelToggle::RenderProcessor || MBParallelToggle::ForceAllSingleThread)
+			if constexpr (!MBParallelToggle::RenderProcessor || MBParallelToggle::ForceAllSingleThread)
 			{
 				EntityQuery.ForEachEntityChunkInCollections(ActiveRenderCollections, Context, ProcessAgentChunk);
 			}
 			else
 			{
+				EntityQuery.CacheArchetypes();
 				EntityQuery.ParallelForEachEntityChunkInCollection(
 					ActiveRenderCollections,
 					Context,
@@ -2619,6 +2415,20 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 	TArray<TArray<int32>> AvailableFreeSlots;
 	if (bNeedsRegistrationSlots)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(FogAgentRegistrationBatchIndex);
+		for (TPair<int32, TObjectPtr<AMassBattleAgentRenderer>>& Pair : MB.AgentRenderers)
+		{
+			if (!IsValid(Pair.Value))
+			{
+				continue;
+			}
+			for (auto& BatchPair : Pair.Value->SpawnedRenderBatches)
+			{
+				FAgentRenderBatchData* BatchData = &BatchPair.Value;
+				const int32 BatchIndex = AllRenderBatches.Add(BatchData);
+				StableBatchIndices.Add(BatchData, BatchIndex);
+			}
+		}
 		AvailableFreeSlots.SetNum(AllRenderBatches.Num());
 	}
 	MBParallelFor<MBParallelToggle::RenderProcessor_Batches>(AllRenderBatches.Num(), [&](int32 BatchIndex)
@@ -3186,7 +2996,6 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			const int32 FrameCount = Data.LocationArray.Num();
 			TotalUploadedElements += FrameCount;
 			NiagaraSystem->SetVariableBool(FName("EnableTextPop"), false);
-			NiagaraSystem->SetVariableInt(FName("SubType"), SubTypeIndex);
 			NiagaraSystem->SetVariableInt(FName("InstanceCount"), FrameCount);
 			if (bIsSimTick)
 			{
@@ -3203,13 +3012,14 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				continue;
 			}
 
+			TRACE_CPUPROFILER_EVENT_SCOPE(FogAgentArraySubmit);
 			UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayVector(NiagaraSystem, FName("LocationArray"), Data.LocationArray);
 			UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayQuat(NiagaraSystem, FName("OrientationArray"), Data.OrientationArray);
 			UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayVector(NiagaraSystem, FName("ScaleArray"), Data.ScaleArray);
 			UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayVector4(NiagaraSystem, FName("DynamicParams0_Array"), Data.DynamicParams0_Array);
 			UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayVector(NiagaraSystem, FName("HealthBar_Opacity_CurrentRatio_TargetRatio_Array"), Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array);
 			UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayBool(NiagaraSystem, FName("IsHidden_Array"), Data.IsHiddenArray);
-			UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayInt32(NiagaraSystem, FName("MeshIndex_Array"), Data.CurrentLODArray);
+			if (Data.bUseMeshIndexArray) UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayInt32(NiagaraSystem, FName("MeshIndex_Array"), Data.CurrentLODArray);
 
 			if (Data.bUsePositionArray)UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayPosition(NiagaraSystem, FName("PositionArray"), Data.LocationArray);
 			if (Data.bUseStyleArray) UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayInt32(NiagaraSystem, FName("StyleArray"), Data.StyleArray);
@@ -3334,6 +3144,7 @@ int32 UMassBattleFogAgentRenderProcessor::AddRenderBatch(AMassBattleAgentRendere
 		return INDEX_NONE;
 	}
 	System->SetVariableStaticMesh(TEXT("AgentMesh"), RendererActor->AgentMesh);
+	System->SetVariableInt(FName("SubType"), RendererActor->SubType.Index);
 	System->SetCastShadow(true);
 
 	// Keep the external Fog renderer on the same Niagara input ABI as the
