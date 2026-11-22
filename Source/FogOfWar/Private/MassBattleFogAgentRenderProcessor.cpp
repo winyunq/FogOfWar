@@ -9,6 +9,15 @@
 #include "MassBattleFogVisionSourceFragment.h"
 #include "ProfilingDebugging/CsvProfiler.h"
 #include "Subsystems/MassBattleFogRenderSubsystem.h"
+#include "NiagaraEmitter.h"
+#include "NiagaraEmitterHandle.h"
+#include "NiagaraScript.h"
+#include "NiagaraSystem.h"
+#include "NiagaraSpriteRendererProperties.h"
+#include "Materials/MaterialInterface.h"
+#include "Algo/Transform.h"
+#include <algorithm>
+#include "Misc/ScopeExit.h"
 
 CSV_DEFINE_CATEGORY(FogMassBattleRender, true);
 
@@ -1112,6 +1121,10 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 	// No configured scene actor means FogOfWar is logically disabled. Execute
 	// MassBattleFrame's actual implementation, not a copied "full scan" branch
 	// inside the fog pipeline. This keeps the no-actor map as the A/B baseline.
+	ON_SCOPE_EXIT
+	{
+	    
+	};
 	UWorld* const World = Context.GetWorld();
 	UMassBattleFogRenderSubsystem* FogRenderSubsystem = World
 		? World->GetSubsystem<UMassBattleFogRenderSubsystem>()
@@ -3795,3 +3808,5 @@ void UMassBattleFogAgentRenderProcessor::AdvanceFrame(FPerLevelAnimState& State,
 	// Write back (clamped to valid frame range)
 	*CurrentFramePtr = FMath::Clamp(currentFrame, 0.0f, 65535.0f);
 }
+
+

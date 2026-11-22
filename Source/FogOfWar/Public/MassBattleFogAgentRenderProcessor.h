@@ -24,6 +24,7 @@
 #include "Mass/EntityHandle.h"
 #include "MassEntityQuery.h"
 #include "Subsystems/MassBattleFogRenderSubsystem.h"
+#include "NiagaraComponent.h"
 #include "MassBattleFogAgentRenderProcessor.generated.h"
 
 // Forward Declarations
@@ -93,6 +94,8 @@ public:
 	UMassBattleFogAgentRenderProcessor();
 	virtual FString GetProcessorName() const override;
 
+
+	
 protected:
 
 	virtual void ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager) override;
@@ -102,6 +105,7 @@ private:
 
 	/** The main entity query for this processor. */
 	FMassEntityQuery EntityQuery;
+	
 
 	/** Lightweight queries for projectile/loot interpolation (runs every frame for attached FX smoothing) */
 	FMassEntityQuery ProjectileInterpQuery;
