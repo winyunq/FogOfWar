@@ -1,0 +1,42 @@
+{
+  "audience": "developer",
+  "developer_declarations": 605,
+  "developer_files": [
+    "Source/FogOfWar/Private/FogOfWarModule.cpp",
+    "Source/FogOfWar/Private/MassBattleFogAgentRenderProcessor.cpp",
+    "Source/FogOfWar/Private/MassBattleFrameFogOfWar.cpp",
+    "Source/FogOfWar/Private/MassBattleFrameFogSceneViewExtension.cpp",
+    "Source/FogOfWar/Private/MassBattleFrameFogSceneViewExtension.h",
+    "Source/FogOfWar/Private/Minimap/MapPackageProfilePaths.cpp",
+    "Source/FogOfWar/Private/Minimap/MapRegion.cpp",
+    "Source/FogOfWar/Private/Subsystems/MassBattleFogRenderSubsystem.cpp",
+    "Source/FogOfWar/Private/UI/MassBattleFrameMinimapSlate.cpp",
+    "Source/FogOfWar/Private/UI/MassBattleFrameMinimapSlate.h",
+    "Source/FogOfWar/Private/UI/MassBattleFrameMinimapWidget.cpp",
+    "Source/FogOfWar/Private/UI/MassBattleTeamColorSceneExtension.cpp",
+    "Source/FogOfWar/Private/Utils/ManagerComponent.cpp",
+    "Source/FogOfWar/Private/Utils/ManagerStatics.cpp",
+    "Source/FogOfWar/Public/FogOfWarModule.h",
+    "Source/FogOfWar/Public/MassBattleFogAgentRenderProcessor.h",
+    "Source/FogOfWar/Public/MassBattleFogVisionSourceFragment.h",
+    "Source/FogOfWar/Public/MassBattleFrameFogOfWar.h",
+    "Source/FogOfWar/Public/Minimap/MapPackageProfilePaths.h",
+    "Source/FogOfWar/Public/Minimap/MapRegion.h",
+    "Source/FogOfWar/Public/Subsystems/MassBattleFogRenderSubsystem.h",
+    "Source/FogOfWar/Public/UI/MassBattleFrameMinimapWidget.h",
+    "Source/FogOfWar/Public/Utils/Macros.h",
+    "Source/FogOfWar/Public/Utils/ManagerComponent.h",
+    "Source/FogOfWar/Public/Utils/ManagerStatics.h"
+  ],
+  "index": "D:/UE5Project/Winyunq/Plugins/FogOfWar/Documentation/Website/index.html",
+  "languages": [
+    "zh-CN",
+    "en"
+  ],
+  "output": "D:/UE5Project/Winyunq/Plugins/FogOfWar/Documentation/Website",
+  "path": "D:/UE5Project/Winyunq/Plugins/FogOfWar/Documentation/Website/index.html",
+  "publication": "local",
+  "source_only": true,
+  "status": "generated",
+  "version": "2.0.0"
+}
