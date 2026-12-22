@@ -16,6 +16,7 @@
 
 #include "CoreMinimal.h"
 #include "Processors/MassBattleAgentRenderProcessor.h"
+#include "Rendering/MassBattleAgentRenderer.h"
 #include "MassAPIEnums.h"
 #include "MassBattleEnums.h"
 #include "MassBattleStructs.h"
@@ -52,6 +53,9 @@ struct FMassBattleFogRenderProxy
 	FMassEntityHandle Entity;
 	int32 SubType = INDEX_NONE;
 	int32 ActiveListIndex = INDEX_NONE;
+	// Canonical particle slot. Registration may temporarily use a different free slot.
+	int32 DenseBatchId = INDEX_NONE;
+	int32 DenseInstanceId = INDEX_NONE;
 	uint32 LastVisitedEpoch = 0;
 	uint32 LastVisibleEpoch = 0;
 	uint32 NiagaraAcquireTag = 0;
@@ -78,6 +82,8 @@ struct FMassBattleFogSubTypeWorkSet
 
 	uint32 MembershipVersion = 0;
 	uint32 DenseLayoutMembershipVersion = MAX_uint32;
+	int32 DenseBatchSize = 0;
+	bool bLayoutDirty = true;
 	TWeakObjectPtr<AMassBattleAgentRenderer> DenseLayoutRenderer;
 };
 
@@ -93,6 +99,8 @@ public:
 
 	UMassBattleFogAgentRenderProcessor();
 	virtual FString GetProcessorName() const override;
+	/** Optional game-provided snapshot. Standalone fog uses its own Mass query. */
+	TFunction<bool(const UMassBattleFogRenderSubsystem&, TArray<FVector4f>&)> SampleWorldVision;
 
 
 	
@@ -114,18 +122,12 @@ private:
 	/** Low-frequency all-world minimap snapshot; never enters the heavy agent render path. */
 	FMassEntityQuery MinimapSnapshotQuery;
 
-	// Cache-coherent low-frequency visibility/source pass. When the fog mask needs
-	// every friendly source, a HashGrid walk already covers the world; processing
-	// the matching Mass chunks once is cheaper than random fragment access per
-	// grid record.
+	// Render admission is independent of the vision sampling cadence.
 	FMassEntityQuery VisibilityWorkSetQuery;
 
-	/** Position/velocity-only sampling over the already filtered source membership. */
 	FMassEntityQuery VisionSourceSampleQuery;
 
 	FParallelGatherer<FMassEntityHandle> RegistrationQueue;
-	FParallelGatherer<FVector4f> VisionSourceQueue;
-	FParallelGatherer<FMassEntityHandle> VisionSourceEntityQueue;
 	FParallelGatherer<FVector4f> MinimapVisionSourceUnitQueue;
 	FParallelGatherer<FVector4f> MinimapFriendlyNonVisionUnitQueue;
 	FParallelGatherer<FVector4f> MinimapOtherUnitQueue;
@@ -146,27 +148,20 @@ private:
 	// Active membership changes; internal archetype ranges rebuild themselves
 	// only when Mass reports an entity-order version change.
 	TSharedPtr<UE::Mass::FEntityCollection> ActiveRenderEntityCollection;
-	// Camera/radius-filtered vision-source membership is rebuilt with the
-	// low-frequency filter. Its positions are sampled independently at the
-	// scene cadence without walking the full population or HashGrid again.
-	TSharedPtr<UE::Mass::FEntityCollection> VisionSourceEntityCollection;
-	uint32 VisionSourceEntityCollectionRevision = 0;
 	uint64 ActiveWorkSetMembershipVersion = 1;
 	uint64 CachedActiveCollectionMembershipVersion = 0;
 	uint32 VisibilityEpoch = 0;
 	uint32 LastRenderWorkSetRevision = 0;
 	double LastFullWorkSetRefreshWorldTime = -TNumericLimits<double>::Max();
 	bool bRenderWorkSetInitialized = false;
-	/** Representation selection changes inside the query; rebuild on the next frame. */
-	bool bPreviousFrameWasSimulationTick = true;
+	// Workers publish representation transitions; only the game thread edits work sets.
+	FParallelGatherer<int32> ChangedRepresentationTypes;
 
 	/** Vertical extent of the 2D fog/camera HashGrid gather. */
 	UPROPERTY(Config, EditAnywhere, Category = "FogOfWar|Performance", meta = (ClampMin = "300.0", Units = "cm"))
 	float ActiveWorkSetHalfHeightUU = 4096.0f;
 
-	/** Avoid Niagara component churn when the camera or fog boundary oscillates. */
-	UPROPERTY(Config, EditAnywhere, Category = "FogOfWar|Performance", meta = (ClampMin = "0.0", Units = "s"))
-	float MinimumBatchIdleSeconds = 20.0f;
+
 
 	// Cached flag enum values for fast HasFlag/SetFlag/ClearFlag | 缓存旗标枚举值
 	EEntityFlags AttackingFlag  = static_cast<EEntityFlags>(EBattleFlags::Attacking);
@@ -197,17 +192,16 @@ private:
 	void DeactivateProxy(int32 ProxyId, UMassAPISubsystem* MassAPI = nullptr);
 	void ReleaseProxy(int32 ProxyId, UMassAPISubsystem* MassAPI = nullptr);
 	void QueueRendererClassLoad(const TSoftClassPtr<AMassBattleAgentRenderer>& RendererClass);
-	void RefreshActiveRenderWorkSet(FMassExecutionContext& ProcessingContext, UMassAPISubsystem& MassAPI, UMassBattleAgentSubsystem& AgentSubsystem, UMassBattleFogRenderSubsystem& FogRenderSubsystem, const bool bCollectVisionSources, const bool bAllowRemoval, const double WorldTimeSeconds);
+	void RefreshActiveRenderWorkSet(FMassExecutionContext& ProcessingContext, UMassAPISubsystem& MassAPI, UMassBattleAgentSubsystem& AgentSubsystem, UMassBattleFogRenderSubsystem& FogRenderSubsystem, const bool bAllowRemoval, const double WorldTimeSeconds);
 	void PrepareDenseRenderFrame(
 		UMassAPISubsystem& MassAPI,
 		UMassBattleSubsystem& MassBattle,
-		TArray<FMassEntityHandle>* OutActiveRenderEntities,
-		bool bForceDenseLayoutRebuild);
+		TArray<FMassEntityHandle>* OutActiveRenderEntities);
 	static void SetBatchFrameCount(FAgentRenderBatchData& Data, int32 Count);
 	void WriteFogGroupSlotIndices(FAgentRenderBatchData& Data, const FVisualizing& Rendering, int32 InstanceId,
 		FMassBattleFogRenderProxy& Proxy, const FVisualize& Visualize, int32 AgentUniqueID);
 
-	void IdleCheck(AMassBattleAgentRenderer* RendererActor, float DeltaTime);
+
 
 	/** Adds a new render batch (e.g., a new Niagara system) to a renderer actor when existing ones are full. */
 	int32 AddRenderBatch(AMassBattleAgentRenderer* RendererActor);
@@ -324,4 +318,24 @@ private:
 	//----------------------------------------------------------------------------------
 
 
+
+    UFUNCTION()
+	void ReleaseRendererBoneTargets(AActor* Actor, EEndPlayReason::Type EndPlayReason)
+	{
+		auto ReleaseTargets = [](const auto& Targets)
+		{
+			if (Targets.BonePosRT) Targets.BonePosRT->RemoveFromRoot();
+			if (Targets.BoneRotRT) Targets.BoneRotRT->RemoveFromRoot();
+			if (Targets.BonePosRT_Prev) Targets.BonePosRT_Prev->RemoveFromRoot();
+			if (Targets.BoneRotRT_Prev) Targets.BoneRotRT_Prev->RemoveFromRoot();
+		};
+		for (const auto& Batch : CastChecked<AMassBattleAgentRenderer>(Actor)->SpawnedRenderBatches)
+		{
+			ReleaseTargets(Batch.Value);
+			for (const FBoneStreamRuntime& Stream : Batch.Value.ExtraBoneStreams)
+			{
+				ReleaseTargets(Stream);
+			}
+		}
+	};
 };

@@ -2,6 +2,12 @@
 // Winyunq commercial integration: see COMMERCIAL_FEATURE_LICENSE.md.
 
 #include "FogOfWarModule.h"
+#include "Processors/MassBattleHostMonoProcessor.h"
+#include "Subsystems/MassBattleFogRenderSubsystem.h"
+#include "MassBattleFogVisionSourceFragment.h"
+#include "MassAPISubsystem.h"
+#include "Fragments/Team.h"
+#include "Fragments/Attack.h"
 
 #include "MassBattleFogAgentRenderProcessor.h"
 #include "MassEntitySettings.h"
@@ -79,6 +85,25 @@ namespace UE::FogOfWar::Private
 
 void FFogOfWarModule::StartupModule()
 {
+	UMassBattleHostMonoProcessor::MakeFxVisibility = [](UWorld* World) -> UMassBattleHostMonoProcessor::FFxVisibility
+	{
+		const auto* Fog = World->GetSubsystem<UMassBattleFogRenderSubsystem>();
+		if (!Fog || !Fog->IsConfiguredActive()) return {};
+		return [Fog](UMassAPISubsystem& MA, FMassEntityHandle Parent, const FVector& Location)
+		{
+			if (!Fog->IsInsideRenderWindow(Location)) return false;
+			const FTeam* Team = MA.GetFragmentPtr<FTeam>(Parent);
+			if (!Team || Fog->GetUnitVisibilityState(Team->index, Location, false) >= 2u) return true;
+			const auto* Policy = MA.GetConstSharedFragmentPtr<FMassBattleFogVisionSourceFragment>(Parent);
+			if (Policy && Policy->VisibilityPolicy == EMassBattleFogVisibilityPolicy::AlwaysFogVisible) return true;
+			if (Fog->IsAttackRevealActive(Parent)) return true;
+			if (!MA.HasFlag(Parent, static_cast<EEntityFlags>(EBattleFlags::Attacking))) return false;
+			const FAttacking* Attack = MA.GetFragmentPtr<FAttacking>(Parent);
+			return Attack && (Attack->State == EAttackState::PreCast_FirstExec
+				|| Attack->State == EAttackState::PreCast || Attack->State == EAttackState::PostCast);
+		};
+	};
+
 	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("FogOfWar"));
 	if (Plugin.IsValid() && !AllShaderSourceDirectoryMappings().Contains(TEXT("/Plugin/FogOfWar")))
 	{
@@ -110,6 +135,7 @@ void FFogOfWarModule::StartupModule()
 
 void FFogOfWarModule::ShutdownModule()
 {
+	UMassBattleHostMonoProcessor::MakeFxVisibility = nullptr;
 	if (PostEngineInitHandle.IsValid())
 	{
 		FCoreDelegates::GetOnPostEngineInit().Remove(PostEngineInitHandle);

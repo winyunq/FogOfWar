@@ -212,6 +212,7 @@ void AMassBattleFrameFogOfWar::SetMassBattleFrameFogArrays()
 		SceneUpload.VisionSourceSamples = MoveTemp(VisionSourceSamples);
 		SceneUpload.VisionRadiusUU = FMath::Max(0.0f, TemporaryVisionRadius);
 		SceneUpload.FogOpacity = FMath::Clamp(FogOpacity, 0.0f, 1.0f);
+		SceneUpload.FogColorGrade = FVector4f(FogTint.R, FogTint.G, FogTint.B, FMath::Clamp(FogSaturation, 0.0f, 1.0f));
 		SceneUpload.SceneProjectionPlaneZ = SceneFogProjectionPlaneZ;
 		SceneUpload.MaxSourcePredictionSeconds = FMath::Max(0.0f, SceneFogSourcePredictionMaxSeconds);
 		SceneUpload.SourceSampleWorldTimeSeconds = VisionSourceSampleWorldTimeSeconds;

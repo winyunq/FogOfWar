@@ -16,6 +16,7 @@ float2 InputExtent;
 float2 InputViewRectMin;
 float2 InputViewRectSize;
 float FogOpacity;
+float4 FogColorGrade;
 uint Debug;
 uint DebugRevealAll;
 Texture2D SceneColor;
@@ -125,6 +126,7 @@ float4 CompositePS(FCompositeVSToPS Input) : SV_Target0
 		return float4(Visibility.xxx, 1.0);
 	}
 
-	const float3 Fogged = Scene.rgb * (1.0 - FogOpacity);
+	const float Luma = dot(Scene.rgb, float3(0.2126, 0.7152, 0.0722));
+	const float3 Fogged = lerp(Luma.xxx, Scene.rgb, FogColorGrade.w) * FogColorGrade.rgb * (1.0 - FogOpacity);
 	return float4(lerp(Fogged, Scene.rgb, saturate(Visibility)), Scene.a);
 }

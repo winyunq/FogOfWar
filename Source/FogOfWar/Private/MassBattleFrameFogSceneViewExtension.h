@@ -41,6 +41,7 @@ struct FMassBattleFrameFogSceneUploadData
 	TArray<FVector4f> VisionSourceSamples;
 	float VisionRadiusUU = 1024.0f;
 	float FogOpacity = 0.3f;
+	FVector4f FogColorGrade = FVector4f(1.0f, 1.0f, 1.0f, 1.0f);
 	float SceneProjectionPlaneZ = 0.0f;
 	float MaxSourcePredictionSeconds = 0.125f;
 	double SourceSampleWorldTimeSeconds = 0.0;
@@ -100,6 +101,7 @@ private:
 	float VisionRadiusUU_RenderThread = 1024.0f;
 	float VisionPredictionSeconds_RenderThread = 0.0f;
 	float FogOpacity_RenderThread = 0.3f;
+	FVector4f FogColorGrade_RenderThread = FVector4f(1.0f, 1.0f, 1.0f, 1.0f);
 	float SceneProjectionPlaneZ_RenderThread = 0.0f;
 	bool bEnabled_GameThread = false;
 	bool bEnabled_RenderThread = false;

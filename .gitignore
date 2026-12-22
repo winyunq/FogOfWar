@@ -7,11 +7,11 @@
 !/[Dd]oxyfile*
 !/.[Dd]oxyfile*
 !/*.uplugin
-!/Source/
-!/Config/
-!/Content/
-!/Resources/
-!/Shaders/
+!/Source
+!/Config
+!/Content
+!/Resources
+!/Shaders
 
 # Generated files and caches are never project inputs.
 **/Binaries/

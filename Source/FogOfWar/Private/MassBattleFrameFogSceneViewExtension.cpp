@@ -57,11 +57,6 @@ namespace
 			SHADER_PARAMETER(float, SceneProjectionPlaneZ)
 			SHADER_PARAMETER_SRV(Buffer<float>, VisionSourcePositions)
 		END_SHADER_PARAMETER_STRUCT()
-
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
 	};
 
 	class FMassBattleFrameFogVisionPS final : public FGlobalShader
@@ -73,11 +68,6 @@ namespace
 		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 			SHADER_PARAMETER(float, VisibilityStateValue)
 		END_SHADER_PARAMETER_STRUCT()
-
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
 	};
 
 	class FMassBattleFrameFogWorldMaskVS final : public FGlobalShader
@@ -93,11 +83,6 @@ namespace
 			SHADER_PARAMETER(float, VisionPredictionSeconds)
 			SHADER_PARAMETER_SRV(Buffer<float>, VisionSourcePositions)
 		END_SHADER_PARAMETER_STRUCT()
-
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
 	};
 
 	class FMassBattleFrameFogWorldMaskPS final : public FGlobalShader
@@ -109,11 +94,6 @@ namespace
 		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 			SHADER_PARAMETER(float, VisibilityStateValue)
 		END_SHADER_PARAMETER_STRUCT()
-
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
 	};
 
 	class FMassBattleFrameFogCompositeVS final : public FGlobalShader
@@ -127,11 +107,6 @@ namespace
 			SHADER_PARAMETER(FVector2f, InputViewRectMin)
 			SHADER_PARAMETER(FVector2f, InputViewRectSize)
 		END_SHADER_PARAMETER_STRUCT()
-
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
 	};
 
 	class FMassBattleFrameFogCompositePS final : public FGlobalShader
@@ -142,17 +117,13 @@ namespace
 
 		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 			SHADER_PARAMETER(float, FogOpacity)
+			SHADER_PARAMETER(FVector4f, FogColorGrade)
 			SHADER_PARAMETER(uint32, Debug)
 			SHADER_PARAMETER(uint32, DebugRevealAll)
 			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColor)
 			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, VisibilityMask)
 			SHADER_PARAMETER_SAMPLER(SamplerState, LinearSampler)
 		END_SHADER_PARAMETER_STRUCT()
-
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
 	};
 
 	IMPLEMENT_GLOBAL_SHADER(FMassBattleFrameFogVisionVS, "/Plugin/FogOfWar/Private/MassBattleFrameFogScene.usf", "VisionVS", SF_Vertex);
@@ -342,6 +313,7 @@ void FMassBattleFrameFogSceneViewExtension::Upload_RenderThread(
 		0.0f,
 		FMath::Max(0.0f, UploadData.MaxSourcePredictionSeconds));
 	FogOpacity_RenderThread = FMath::Clamp(UploadData.FogOpacity, 0.0f, 1.0f);
+	FogColorGrade_RenderThread = UploadData.FogColorGrade;
 	SceneProjectionPlaneZ_RenderThread = UploadData.SceneProjectionPlaneZ;
 	bEnabled_RenderThread = UploadData.bEnabled;
 	bDebug_RenderThread = UploadData.bDebug;
@@ -612,6 +584,7 @@ FScreenPassTexture FMassBattleFrameFogSceneViewExtension::PostProcessPass_Render
 	CompositeVS.InputViewRectSize = FVector2f(InputViewRect.Width(), InputViewRect.Height());
 	FMassBattleFrameFogCompositePS::FParameters CompositePS;
 	CompositePS.FogOpacity = FogOpacity_RenderThread;
+	CompositePS.FogColorGrade = FogColorGrade_RenderThread;
 	CompositePS.Debug = bDebug_RenderThread ? 1u : 0u;
 	CompositePS.DebugRevealAll = 0u;
 	CompositePS.SceneColor = SceneColor.Texture;
