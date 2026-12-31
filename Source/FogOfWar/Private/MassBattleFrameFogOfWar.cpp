@@ -3,9 +3,14 @@
 
 #include "MassBattleFrameFogOfWar.h"
 #include "MassBattleFrameFogSceneViewExtension.h"
+#include "MassBattleFogCadence.h"
+#include "Subsystems/MassBattleSubsystem.h"
 
 #include "Components/SceneComponent.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/LocalPlayer.h"
+#include "SceneView.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "Camera/PlayerCameraManager.h"
@@ -57,38 +62,40 @@ void AMassBattleFrameFogOfWar::Tick(const float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 
-	if (!bFogActive)
+	// 暂停时仍可移动镜头。只有视口移出已覆盖区域时 Configure 才要求重采样。
+	EnsureWorldVisibilityMask();
+	ConfigureRenderFilter();
+}
+
+void AMassBattleFrameFogOfWar::HandleBattleFrame(float StepSeconds, int32 Tick)
+{
+	bForceLogicMaskUpdate |= LogicMaskUpdateRateHz > 0.0f
+		&& UE::FogOfWar::IsSampleFrame(Tick, StepSeconds, LogicMaskUpdateRateHz);
+	// 一次渲染包含多个逻辑步时只取最终位置，遮罩随下一次场景采样提交。
+	if (FogUpdateRateHz <= 0.0f || UE::FogOfWar::IsSampleFrame(Tick, StepSeconds, FogUpdateRateHz))
 	{
-		return;
+		Filter->RequestVisionSourceCollection();
 	}
-
-	ConsumeGpuMaskReadback();
-
-	const double CurrentTime = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
-	if (FogUpdateRateHz > 0.0f && CurrentTime - LastParameterPushTime < 1.0 / FogUpdateRateHz)
-	{
-		return;
-	}
-
-	PushMassBattleFrameFogParameters();
 }
 
 void AMassBattleFrameFogOfWar::ActivateMassBattleFrameFog()
 {
+	// 重复激活不重建渲染扩展，保留当前正在读回的视野。
 	if (bFogActive)
 	{
 		return;
 	}
 
-	EnsureWorldVisibilityMask();
-	MaskReadbackMailbox = MakeShared<FMassBattleFrameFogMaskReadbackMailbox, ESPMode::ThreadSafe>();
 	SceneViewExtension = FSceneViewExtensions::NewExtension<FMassBattleFrameFogSceneViewExtension>();
 
+	Filter = GetWorld()->GetSubsystem<UMassBattleFogRenderSubsystem>();
+	Battle = GetWorld()->GetSubsystem<UMassBattleSubsystem>();
+	Battle->MassBattleTick.AddUniqueDynamic(this, &ThisClass::HandleBattleFrame);
+	Filter->OnVisionSourcesReady.BindUObject(this, &ThisClass::UploadVisionSources);
+	ResolveMapBounds();
 	bFogActive = true;
 	bForceLogicMaskUpdate = true;
-	LastLogicMaskPushTime = -TNumericLimits<double>::Max();
 	PrimaryActorTick.SetTickFunctionEnable(true);
-	ConfigureRenderFilter();
 	PushMassBattleFrameFogParameters();
 }
 
@@ -96,56 +103,96 @@ void AMassBattleFrameFogOfWar::DeactivateMassBattleFrameFog()
 {
 	bFogActive = false;
 	bForceLogicMaskUpdate = true;
-	LastLogicMaskPushTime = -TNumericLimits<double>::Max();
 	PrimaryActorTick.SetTickFunctionEnable(false);
-	ConfigureRenderFilter();
+	// 结束本次场景的采样订阅，世界销毁后不再访问其子系统。
+	if (Battle.IsValid()) Battle->MassBattleTick.RemoveDynamic(this, &ThisClass::HandleBattleFrame);
+	// 只有当前场景的视野提供者负责清空共享滤镜。
+	if (Filter.IsValid() && Filter->OnVisionSourcesReady.IsBoundToObject(this))
+	{
+		Filter->OnVisionSourcesReady.Unbind();
+		ConfigureRenderFilter();
+	}
+	Filter.Reset();
+	Battle.Reset();
 
+	// 蓝图可先关闭迷雾再结束对局，只释放本次激活创建的扩展。
 	if (SceneViewExtension.IsValid())
 	{
 		SceneViewExtension->Release_GameThread();
 		SceneViewExtension.Reset();
 	}
-	MaskReadbackMailbox.Reset();
 }
 
 void AMassBattleFrameFogOfWar::PushMassBattleFrameFogParameters()
 {
+	// 未开启迷雾时，属性变化只保存设置，不生成新的视野帧。
 	if (!bFogActive)
 	{
 		return;
 	}
 
-	const double StartSeconds = FPlatformTime::Seconds();
 	EnsureWorldVisibilityMask();
 	ConfigureRenderFilter();
-	SetMassBattleFrameFogArrays();
-	LastParameterPushTime = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
+	Filter->RequestVisionSourceCollection();
+}
 
-	LastPerfStats.ParameterPushMs = static_cast<float>((FPlatformTime::Seconds() - StartSeconds) * 1000.0);
+void AMassBattleFrameFogOfWar::UploadVisionSources(TArray<FVector4f> VisionSourceSamples, double SourceWorldTimeSeconds)
+{
+	const double StartSeconds = FPlatformTime::Seconds();
+	LastPerfStats.SourceCount = VisionSourceSamples.Num();
+	LastPerfStats.BatchCount = 0;
+	const uint32 Revision = Filter->GetVisionRevision();
+	const bool bUpdateLogicMask = bWorldMaskLayoutValid
+		&& (bForceLogicMaskUpdate || LogicMaskUpdateRateHz <= 0.0f || SubmittedVisionRevision != Revision);
+
+	FMassBattleFrameFogSceneUploadData SceneUpload;
+	SceneUpload.VisionSourceSamples = MoveTemp(VisionSourceSamples);
+	SceneUpload.VisionRadiusUU = FMath::Max(0.0f, TemporaryVisionRadius);
+	SceneUpload.FogOpacity = FMath::Clamp(FogOpacity, 0.0f, 1.0f);
+	SceneUpload.FogColorGrade = FVector4f(FogTint.R, FogTint.G, FogTint.B, FMath::Clamp(FogSaturation, 0.0f, 1.0f));
+	SceneUpload.SceneProjectionPlaneZ = SceneFogProjectionPlaneZ;
+	SceneUpload.MaxSourcePredictionSeconds = FMath::Max(0.0f, SceneFogSourcePredictionMaxSeconds);
+	SceneUpload.SourceSampleWorldTimeSeconds = SourceWorldTimeSeconds;
+	SceneUpload.UploadWorldTimeSeconds = GetWorld()->GetTimeSeconds();
+	SceneUpload.WorldMaskMin = WorldMaskMin;
+	SceneUpload.WorldMaskSize = WorldMaskSize;
+	SceneUpload.WorldMaskDimensions = WorldMaskDimensions;
+	// 视野图按逻辑帧提交。读回任务只会向发起这次绘制的观察者交付结果。
+	if (bUpdateLogicMask)
+	{
+		SceneUpload.WorldMaskResource = WorldVisibilityMask->GameThread_GetRenderTargetResource();
+		SceneUpload.OnMaskReady = [Owner = TWeakObjectPtr<AMassBattleFrameFogOfWar>(this), Revision,
+			Dimensions = WorldMaskDimensions, Min = WorldMaskMin, CellSize = WorldMaskCellSize](TArray<uint8>&& Cells)
+		{
+			auto* Fog = Owner.Get();
+			// GPU 执行期间可以结束对局、切换观察阵营或移动镜头，旧图只属于原观察窗口。
+			if (Fog && Fog->bFogActive && Fog->Filter->GetVisionRevision() == Revision
+				&& Fog->WorldMaskDimensions == Dimensions && Fog->WorldMaskMin == Min && Fog->WorldMaskCellSize == CellSize)
+			{
+				Fog->Filter->UpdateGpuVisibilityStates(MoveTemp(Cells), Dimensions, Min, CellSize);
+			}
+		};
+		SubmittedVisionRevision = Revision;
+		bForceLogicMaskUpdate = false;
+	}
+	SceneUpload.bEnabled = bFogActive;
+	SceneUpload.bDebug = bFogDebug;
+	SceneUpload.bDebugRevealAll = bDebugRevealAll;
+	SceneViewExtension->Upload_GameThread(MoveTemp(SceneUpload));
+
+	LastPerfStats.ArrayUploadMs = static_cast<float>((FPlatformTime::Seconds() - StartSeconds) * 1000.0);
+	LastPerfStats.ParameterPushMs = LastPerfStats.ArrayUploadMs;
 	LastPerfStats.ParameterPushCount++;
 	LastPerfStats.bSceneGpuPathActive = SceneViewExtension.IsValid();
-	int32 PerfViewingTeamIndex = INDEX_NONE;
-	if (const UMassBattleFogRenderSubsystem* RenderFilter = GetWorld()
-		? GetWorld()->GetSubsystem<UMassBattleFogRenderSubsystem>()
-		: nullptr)
-	{
-		LastPerfStats.MaskGeneration = static_cast<int32>(RenderFilter->GetMaskGeneration());
-		LastPerfStats.bVisibilityMaskReady = RenderFilter->IsMaskReady();
-		LastPerfStats.bUnitFilterActive = RenderFilter->IsFilteringActive();
-		LastPerfStats.ActiveProxyCount = RenderFilter->GetActiveProxyCount();
-		LastPerfStats.NiagaraUploadElementCount = RenderFilter->GetUploadedElementCount();
-		PerfViewingTeamIndex = RenderFilter->GetLocalPlayerTeamIndex();
-	}
-	else
-	{
-		LastPerfStats.MaskGeneration = 0;
-		LastPerfStats.bVisibilityMaskReady = false;
-		LastPerfStats.bUnitFilterActive = false;
-		LastPerfStats.ActiveProxyCount = 0;
-		LastPerfStats.NiagaraUploadElementCount = 0;
-	}
+	const int32 PerfViewingTeamIndex = Filter->GetLocalPlayerTeamIndex();
+	LastPerfStats.MaskGeneration = static_cast<int32>(Filter->GetMaskGeneration());
+	LastPerfStats.bVisibilityMaskReady = Filter->IsMaskReady();
+	LastPerfStats.bUnitFilterActive = Filter->IsFilteringActive();
+	LastPerfStats.ActiveProxyCount = Filter->GetActiveProxyCount();
+	LastPerfStats.NiagaraUploadElementCount = Filter->GetUploadedElementCount();
 
-	if (bEnablePerformanceStats && bLogPerformanceToOutputLog && GetWorld() && GetWorld()->GetTimeSeconds() - LastPerformanceLogTime >= PerformanceLogInterval)
+	// 只有显式开启日志时，才按配置间隔输出迷雾性能数据。
+	if (bEnablePerformanceStats && bLogPerformanceToOutputLog && GetWorld()->GetTimeSeconds() - LastPerformanceLogTime >= PerformanceLogInterval)
 	{
 		UE_LOG(LogMassBattleFrameFog, Log,
 			TEXT("[FogOfWarPerf][MassBattleFrameFog] ParameterPush=%.3fms ArrayUpload=%.3fms Sources=%d Batches=%d ActiveProxies=%d NiagaraElements=%d SceneGPU=%s Filter=%s MaskReady=%s MaskGen=%d SceneRateHz=%.3f LogicRateHz=%.3f LogicMask=%dx%d Radius=%.1f Team=%d"),
@@ -167,77 +214,6 @@ void AMassBattleFrameFogOfWar::PushMassBattleFrameFogParameters()
 			PerfViewingTeamIndex);
 		LastPerformanceLogTime = GetWorld()->GetTimeSeconds();
 	}
-}
-
-void AMassBattleFrameFogOfWar::SetMassBattleFrameFogArrays()
-{
-	const double StartSeconds = FPlatformTime::Seconds();
-	LastPerfStats.SourceCount = 0;
-	LastPerfStats.BatchCount = 0;
-
-	UWorld* World = GetWorld();
-	UMassBattleFogRenderSubsystem* RenderFilter = World ? World->GetSubsystem<UMassBattleFogRenderSubsystem>() : nullptr;
-
-	// Sources were gathered only when requested, inside the replacement render
-	// processor's existing entity traversal. This avoids the former second walk
-	// over every renderer batch and uploads only friendly/allied XY+velocity values.
-	TArray<FVector4f> VisionSourceSamples;
-	uint32 VisionCollectionRevision = 0;
-	double VisionSourceSampleWorldTimeSeconds = 0.0;
-	bool bVisionSourcesMatchCurrentWindow = false;
-	if (RenderFilter)
-	{
-		RenderFilter->CopyLatestVisionSources(
-			VisionSourceSamples,
-			VisionCollectionRevision,
-			VisionSourceSampleWorldTimeSeconds);
-		bVisionSourcesMatchCurrentWindow = VisionCollectionRevision == RenderFilter->GetVisionCollectionRevision();
-		RenderFilter->RequestVisionSourceCollection();
-	}
-
-	LastPerfStats.SourceCount = VisionSourceSamples.Num();
-	if (SceneViewExtension.IsValid())
-	{
-		const double UploadWorldTimeSeconds = World ? World->GetTimeSeconds() : 0.0;
-		const bool bLogicMaskDue = bForceLogicMaskUpdate
-			|| LogicMaskUpdateRateHz <= 0.0f
-			|| UploadWorldTimeSeconds - LastLogicMaskPushTime >= 1.0 / LogicMaskUpdateRateHz;
-		const bool bCanUploadMasks = bVisionSourcesMatchCurrentWindow
-			&& bWorldMaskLayoutValid;
-		const bool bUpdateLogicMask = bCanUploadMasks
-			&& bLogicMaskDue
-			&& WorldVisibilityMask != nullptr;
-
-		FMassBattleFrameFogSceneUploadData SceneUpload;
-		SceneUpload.VisionSourceSamples = MoveTemp(VisionSourceSamples);
-		SceneUpload.VisionRadiusUU = FMath::Max(0.0f, TemporaryVisionRadius);
-		SceneUpload.FogOpacity = FMath::Clamp(FogOpacity, 0.0f, 1.0f);
-		SceneUpload.FogColorGrade = FVector4f(FogTint.R, FogTint.G, FogTint.B, FMath::Clamp(FogSaturation, 0.0f, 1.0f));
-		SceneUpload.SceneProjectionPlaneZ = SceneFogProjectionPlaneZ;
-		SceneUpload.MaxSourcePredictionSeconds = FMath::Max(0.0f, SceneFogSourcePredictionMaxSeconds);
-		SceneUpload.SourceSampleWorldTimeSeconds = VisionSourceSampleWorldTimeSeconds;
-		SceneUpload.UploadWorldTimeSeconds = UploadWorldTimeSeconds;
-		SceneUpload.WorldMaskMin = WorldMaskMin;
-		SceneUpload.WorldMaskSize = WorldMaskSize;
-		SceneUpload.WorldMaskCellSize = WorldMaskCellSize;
-		SceneUpload.WorldMaskDimensions = WorldMaskDimensions;
-		SceneUpload.WorldMaskResource = bUpdateLogicMask
-			? WorldVisibilityMask->GameThread_GetRenderTargetResource()
-			: nullptr;
-		SceneUpload.ReadbackMailbox = MaskReadbackMailbox;
-		SceneUpload.bUpdateLogicMask = bUpdateLogicMask;
-		SceneUpload.bEnabled = bFogActive;
-		SceneUpload.bDebug = bFogDebug;
-		SceneUpload.bDebugRevealAll = bDebugRevealAll;
-		SceneViewExtension->Upload_GameThread(MoveTemp(SceneUpload));
-		if (bUpdateLogicMask)
-		{
-			LastLogicMaskPushTime = UploadWorldTimeSeconds;
-			bForceLogicMaskUpdate = false;
-		}
-	}
-
-	LastPerfStats.ArrayUploadMs = static_cast<float>((FPlatformTime::Seconds() - StartSeconds) * 1000.0);
 }
 
 void AMassBattleFrameFogOfWar::SetTemporaryVisionRadius(const float InRadius)
@@ -268,14 +244,7 @@ void AMassBattleFrameFogOfWar::SetDebugRevealAll(const bool bInRevealAll)
 
 void AMassBattleFrameFogOfWar::ConfigureRenderFilter()
 {
-	UWorld* World = GetWorld();
-	UMassBattleFogRenderSubsystem* RenderFilter = World ? World->GetSubsystem<UMassBattleFogRenderSubsystem>() : nullptr;
-	if (!RenderFilter)
-	{
-		return;
-	}
-
-	RenderFilter->Configure(
+	Filter->Configure(
 		bFogActive,
 		bDebugRevealAll,
 		TemporaryVisionRadius,
@@ -290,35 +259,29 @@ void AMassBattleFrameFogOfWar::ConfigureRenderFilter()
 		UnitVisibilityRemovalDelay);
 }
 
-bool AMassBattleFrameFogOfWar::ResolveWorldMaskLayout()
+void AMassBattleFrameFogOfWar::ResolveMapBounds()
 {
 	UWorld* World = GetWorld();
-	const UMassBattleHashGridSubsystem* HashGrid = World ? World->GetSubsystem<UMassBattleHashGridSubsystem>() : nullptr;
-	if (!HashGrid)
-	{
-		return false;
-	}
-
+	MapRegion.Reset();
 	FVector2D RegionMin(-SceneFogFallbackMapSizeUU * 0.5, -SceneFogFallbackMapSizeUU * 0.5);
 	FVector2D RegionMax(SceneFogFallbackMapSizeUU * 0.5, SceneFogFallbackMapSizeUU * 0.5);
 	bool bFoundWorldRegion = false;
 	for (TActorIterator<AMapRegion> It(World); It; ++It)
 	{
-		const AMapRegion* Region = *It;
-		if (!Region || !Region->RegionComponent)
-		{
-			continue;
-		}
+		AMapRegion* Region = *It;
 		const FBoxSphereBounds Bounds = Region->RegionComponent->Bounds;
+		// 优先使用关卡中有实际面积的地图区域。
 		if (Bounds.BoxExtent.X > 0.0 && Bounds.BoxExtent.Y > 0.0)
 		{
 			RegionMin = FVector2D(Bounds.Origin.X - Bounds.BoxExtent.X, Bounds.Origin.Y - Bounds.BoxExtent.Y);
 			RegionMax = FVector2D(Bounds.Origin.X + Bounds.BoxExtent.X, Bounds.Origin.Y + Bounds.BoxExtent.Y);
+			MapRegion = Region;
 			bFoundWorldRegion = true;
 			break;
 		}
 	}
 
+	// 没有区域演员的地图从地图配置读取边界。
 	if (!bFoundWorldRegion)
 	{
 		FConfigFile Config;
@@ -335,6 +298,70 @@ bool AMassBattleFrameFogOfWar::ResolveWorldMaskLayout()
 		RegionMax = RegionMin + FVector2D(FMath::Max(1.0f, SizeX), FMath::Max(1.0f, SizeY));
 	}
 
+	MapMinimum = RegionMin;
+	MapMaximum = RegionMax;
+}
+
+void AMassBattleFrameFogOfWar::UpdateGroundCorners(APlayerController* Player)
+{
+	ULocalPlayer* Local = Player ? Player->GetLocalPlayer() : nullptr;
+	FSceneViewProjectionData Projection;
+	// 没有本地视口时按相机中心覆盖战场，不能沿用已关闭窗口的地面范围。
+	if (!Local || !Local->ViewportClient || !Local->GetProjectionData(Local->ViewportClient->Viewport, Projection))
+	{
+		GroundCorners.Reset();
+		CachedViewRect = FIntRect(0, 0, 0, 0);
+		return;
+	}
+
+	const FIntRect Rect = Projection.GetConstrainedViewRect();
+	const FMatrix ViewProjection = Projection.ComputeViewProjectionMatrix();
+	// 镜头、视口和战场平面相同，四个地面交点也相同。
+	if (Rect == CachedViewRect && ViewProjection == CachedViewProjection
+		&& SceneFogProjectionPlaneZ == CachedProjectionPlaneZ) return;
+
+	CachedViewRect = Rect;
+	CachedViewProjection = ViewProjection;
+	CachedProjectionPlaneZ = SceneFogProjectionPlaneZ;
+	GroundCorners.Reset();
+	const FMatrix Inverse = ViewProjection.InverseFast();
+	const FVector2D Corners[] = {
+		FVector2D(Rect.Min.X, Rect.Min.Y), FVector2D(Rect.Max.X, Rect.Min.Y),
+		FVector2D(Rect.Min.X, Rect.Max.Y), FVector2D(Rect.Max.X, Rect.Max.Y)
+	};
+	for (const auto& Corner : Corners)
+	{
+		FVector Origin, Direction;
+		FSceneView::DeprojectScreenToWorld(Corner, Rect, Inverse, Origin, Direction);
+		// 与地面平行的射线不定义战场边界。
+		if (FMath::Abs(Direction.Z) <= UE_SMALL_NUMBER) continue;
+		const double Distance = (SceneFogProjectionPlaneZ - Origin.Z) / Direction.Z;
+		// 只有位于镜头前方的地面交点参与视野裁剪。
+		if (Distance > 0.0) GroundCorners.Add(FVector2D(Origin + Direction * Distance));
+	}
+}
+
+bool AMassBattleFrameFogOfWar::ResolveWorldMaskLayout()
+{
+	UWorld* World = GetWorld();
+	const UMassBattleHashGridSubsystem* HashGrid = World->GetSubsystem<UMassBattleHashGridSubsystem>();
+	// 逻辑视野与单位网格共用坐标系，网格就绪前不发布地图布局。
+	if (!HashGrid)
+	{
+		return false;
+	}
+
+	// 地图范围随关卡确定。运行中修改盒体尺寸时读取已有组件，不重新搜索世界或读取 ini。
+	FVector2D RegionMin = MapMinimum;
+	FVector2D RegionMax = MapMaximum;
+	// 编辑器地图使用区域组件，纯配置地图使用激活时读取的边界。
+	if (const AMapRegion* Region = MapRegion.Get())
+	{
+		const FBoxSphereBounds& Bounds = Region->RegionComponent->Bounds;
+		RegionMin = FVector2D(Bounds.Origin - Bounds.BoxExtent);
+		RegionMax = FVector2D(Bounds.Origin + Bounds.BoxExtent);
+	}
+
 	const FVector2D GridOrigin(HashGrid->GridOrigin.X, HashGrid->GridOrigin.Y);
 	const FVector2D CellSize(
 		FMath::Max(1.0, HashGrid->AgentCellSize.X),
@@ -343,46 +370,10 @@ bool AMassBattleFrameFogOfWar::ResolveWorldMaskLayout()
 	FVector2D RequiredMin = RegionMin;
 	FVector2D RequiredMax = RegionMax;
 	{
-		TArray<FVector2D, TInlineAllocator<4>> GroundCorners;
 		APlayerController* PlayerController = World->GetFirstPlayerController();
-		int32 ViewportWidth = 0;
-		int32 ViewportHeight = 0;
-		if (PlayerController)
-		{
-			PlayerController->GetViewportSize(ViewportWidth, ViewportHeight);
-		}
-		if (PlayerController && ViewportWidth > 0 && ViewportHeight > 0)
-		{
-			const FVector2D ScreenCorners[4] =
-			{
-				FVector2D(0.0, 0.0),
-				FVector2D(static_cast<double>(ViewportWidth), 0.0),
-				FVector2D(0.0, static_cast<double>(ViewportHeight)),
-				FVector2D(static_cast<double>(ViewportWidth), static_cast<double>(ViewportHeight))
-			};
-			for (const FVector2D& ScreenCorner : ScreenCorners)
-			{
-				FVector RayOrigin;
-				FVector RayDirection;
-				if (!PlayerController->DeprojectScreenPositionToWorld(
-					static_cast<float>(ScreenCorner.X),
-					static_cast<float>(ScreenCorner.Y),
-					RayOrigin,
-					RayDirection)
-					|| FMath::Abs(RayDirection.Z) <= UE_SMALL_NUMBER)
-				{
-					continue;
-				}
-				const double RayDistance = (SceneFogProjectionPlaneZ - RayOrigin.Z) / RayDirection.Z;
-				if (RayDistance > 0.0)
-				{
-					const FVector GroundPoint = RayOrigin + RayDirection * RayDistance;
-					GroundCorners.Add(FVector2D(GroundPoint.X, GroundPoint.Y));
-				}
-			}
-		}
-
+		UpdateGroundCorners(PlayerController);
 		bool bHasUsableGroundFootprint = false;
+		// 至少需要两个地面交点才能围出视野矩形。
 		if (GroundCorners.Num() >= 2)
 		{
 			RequiredMin = GroundCorners[0];
@@ -397,6 +388,7 @@ bool AMassBattleFrameFogOfWar::ResolveWorldMaskLayout()
 			bHasUsableGroundFootprint = RequiredMax.X - RequiredMin.X > 1.0
 				&& RequiredMax.Y - RequiredMin.Y > 1.0;
 		}
+		// 视线越过地平线时用相机周围的预设范围更新视野。
 		if (!bHasUsableGroundFootprint)
 		{
 			const FVector CameraLocation = PlayerController && PlayerController->PlayerCameraManager
@@ -424,6 +416,7 @@ bool AMassBattleFrameFogOfWar::ResolveWorldMaskLayout()
 			&& RequiredMin.Y >= CameraRenderCullMin.Y + CullRecenterGuard
 			&& RequiredMax.X <= CameraRenderCullMax.X - CullRecenterGuard
 			&& RequiredMax.Y <= CameraRenderCullMax.Y - CullRecenterGuard;
+		// 相机离开缓冲带后才重建单位裁剪窗口。
 		if (!bFootprintInsideCullGuard)
 		{
 			// Snap the broad-phase window to HashGrid cells and retain it until the
@@ -461,6 +454,7 @@ bool AMassBattleFrameFogOfWar::ResolveWorldMaskLayout()
 	const int64 RequiredMaxCellY = FMath::CeilToInt64((RequiredMax.Y - GridOrigin.Y) / CellSize.Y);
 	const int64 RequiredWidth = RequiredMaxCellX - RequiredMinCellX;
 	const int64 RequiredHeight = RequiredMaxCellY - RequiredMinCellY;
+	// 视野与地图没有交集时不绘制地面遮罩。
 	if (RequiredWidth <= 0 || RequiredHeight <= 0)
 	{
 		return false;
@@ -473,13 +467,14 @@ bool AMassBattleFrameFogOfWar::ResolveWorldMaskLayout()
 	{
 		const int64 GuardCells = FMath::Max(1, CameraMaskGuardBandCells);
 		const int64 DesiredWidth = FMath::RoundUpToPowerOfTwo(
-			static_cast<uint64>(FMath::Max<int64>(1, RequiredWidth + GuardCells * 2)));
+			static_cast<uint64>(RequiredWidth + GuardCells * 2));
 		const int64 DesiredHeight = FMath::RoundUpToPowerOfTwo(
-			static_cast<uint64>(FMath::Max<int64>(1, RequiredHeight + GuardCells * 2)));
+			static_cast<uint64>(RequiredHeight + GuardCells * 2));
 
 		const bool bCurrentLayoutCompatible = WorldMaskDimensions.X > 0
 			&& WorldMaskDimensions.Y > 0
 			&& WorldMaskCellSize.Equals(CellSize, UE_SMALL_NUMBER);
+		// 只有网格分辨率一致才能沿用上一次的遮罩布局。
 		if (bCurrentLayoutCompatible)
 		{
 			const int64 CurrentMinCellX = FMath::RoundToInt64((WorldMaskMin.X - GridOrigin.X) / CellSize.X);
@@ -490,6 +485,7 @@ bool AMassBattleFrameFogOfWar::ResolveWorldMaskLayout()
 				&& RequiredMinCellY >= CurrentMinCellY + GuardCells
 				&& RequiredMaxCellX <= InnerMaxCellX
 				&& RequiredMaxCellY <= InnerMaxCellY;
+			// 相机在预留边距内移动时维持同一套网格坐标。
 			if (bInsideGuardBand)
 			{
 				return true;
@@ -509,10 +505,9 @@ bool AMassBattleFrameFogOfWar::ResolveWorldMaskLayout()
 		MinCellY = RequiredCenterCellY - Height / 2;
 	}
 
-	const int64 CellCount = Width * Height;
-	if (Width <= 0 || Height <= 0
-		|| Width > MaxWorldMaskDimension || Height > MaxWorldMaskDimension
-		|| CellCount <= 0 || CellCount > MaxWorldMaskCells)
+	// 逻辑遮罩受单边纹理尺寸及总格数预算限制。
+	if (Width > MaxWorldMaskDimension || Height > MaxWorldMaskDimension
+		|| Width * Height > MaxWorldMaskCells)
 	{
 		return false;
 	}
@@ -531,11 +526,13 @@ void AMassBattleFrameFogOfWar::EnsureWorldVisibilityMask()
 	const FVector2D PreviousWorldMin = WorldMaskMin;
 	const FVector2D PreviousWorldSize = WorldMaskSize;
 	bWorldMaskLayoutValid = ResolveWorldMaskLayout();
+	// 本帧没有可覆盖的地图区域时保留上一张可见性纹理。
 	if (!bWorldMaskLayoutValid)
 	{
 		return;
 	}
 
+	// 一场对局共用一张遮罩，首次取得布局时创建。
 	if (!WorldVisibilityMask)
 	{
 		WorldVisibilityMask = NewObject<UTextureRenderTarget2D>(this, TEXT("MassBattleFogWorldVisibilityMask"), RF_Transient);
@@ -545,6 +542,7 @@ void AMassBattleFrameFogOfWar::EnsureWorldVisibilityMask()
 		|| WorldVisibilityMask->SizeY != WorldMaskDimensions.Y
 		|| PreviousDimensions != WorldMaskDimensions
 		|| PreviousCellSize != WorldMaskCellSize;
+	// 尺寸或网格比例改变后需要重新分配遮罩。
 	if (bNeedsInitialization)
 	{
 		WorldVisibilityMask->ClearColor = FLinearColor::Black;
@@ -563,36 +561,4 @@ void AMassBattleFrameFogOfWar::EnsureWorldVisibilityMask()
 		|| PreviousWorldMin != WorldMaskMin
 		|| PreviousWorldSize != WorldMaskSize;
 	bForceLogicMaskUpdate |= bNeedsInitialization || bWorldLayoutChanged;
-}
-
-void AMassBattleFrameFogOfWar::ConsumeGpuMaskReadback()
-{
-	if (!MaskReadbackMailbox.IsValid())
-	{
-		return;
-	}
-
-	FMassBattleFrameFogMaskReadbackData ReadbackData;
-	if (!MaskReadbackMailbox->Consume_GameThread(ReadbackData))
-	{
-		return;
-	}
-	if (ReadbackData.Dimensions != WorldMaskDimensions
-		|| ReadbackData.WorldMin != WorldMaskMin
-		|| ReadbackData.CellSize != WorldMaskCellSize)
-	{
-		// A map/layout change can complete an older asynchronous pair after the
-		// actor has already rebuilt its HashGrid-aligned render target.
-		return;
-	}
-
-	UWorld* World = GetWorld();
-	if (UMassBattleFogRenderSubsystem* RenderFilter = World ? World->GetSubsystem<UMassBattleFogRenderSubsystem>() : nullptr)
-	{
-		RenderFilter->UpdateGpuVisibilityStates(
-			MoveTemp(ReadbackData.VisibilityStates),
-			ReadbackData.Dimensions,
-			ReadbackData.WorldMin,
-			ReadbackData.CellSize);
-	}
 }

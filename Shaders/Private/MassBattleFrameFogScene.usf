@@ -18,7 +18,6 @@ float2 InputViewRectSize;
 float FogOpacity;
 float4 FogColorGrade;
 uint Debug;
-uint DebugRevealAll;
 Texture2D SceneColor;
 Texture2D VisibilityMask;
 SamplerState LinearSampler;
@@ -115,12 +114,9 @@ FCompositeVSToPS CompositeVS(uint VertexID : SV_VertexID)
 float4 CompositePS(FCompositeVSToPS Input) : SV_Target0
 {
 	const float4 Scene = SceneColor.Sample(LinearSampler, Input.SceneUV);
-	if (DebugRevealAll != 0u)
-	{
-		return Scene;
-	}
 
 	const float Visibility = VisibilityMask.Sample(LinearSampler, Input.MaskUV).r;
+	// The mask preview displays visibility values without the scene colour grade.
 	if (Debug != 0u)
 	{
 		return float4(Visibility.xxx, 1.0);

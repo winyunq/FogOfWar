@@ -10,6 +10,7 @@ namespace MassBattleMapProfilePaths
 {
 	FString GetCanonicalMapPackagePath(const UWorld* World)
 	{
+		// 预览控件没有地图包，使用默认配置目录。
 		if (!World)
 		{
 			return TEXT("/Default");

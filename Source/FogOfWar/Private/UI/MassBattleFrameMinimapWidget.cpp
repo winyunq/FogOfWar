@@ -14,7 +14,8 @@
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/Paths.h"
 #include "Subsystems/MassBattleFogRenderSubsystem.h"
-#include "TimerManager.h"
+#include "Subsystems/MassBattleSubsystem.h"
+#include "MassBattleFogCadence.h"
 #include "UI/MassBattleFrameMinimapSlate.h"
 
 namespace
@@ -40,22 +41,15 @@ namespace
 		return MassBattleMapProfilePaths::GetMinimapBackgroundIniPath(World);
 	}
 
-	bool ReadMinimapColor(const FConfigFile& IniFile, const TCHAR* Key, FLinearColor& InOutColor)
+	void ReadMinimapColor(const FConfigFile& IniFile, const TCHAR* Key, FLinearColor& InOutColor)
 	{
 		FString Value;
-		if (!IniFile.GetString(MinimapColorSection, Key, Value))
-		{
-			return false;
-		}
-
 		FLinearColor ParsedColor;
-		if (!ParsedColor.InitFromString(Value))
+		// 只有本地图提供了可解析的阵营颜色才覆盖默认色。
+		if (IniFile.GetString(MinimapColorSection, Key, Value) && ParsedColor.InitFromString(Value))
 		{
-			return false;
+			InOutColor = ParsedColor;
 		}
-
-		InOutColor = ParsedColor;
-		return true;
 	}
 }
 
@@ -64,6 +58,7 @@ UMassBattleFrameMinimapWidget::UMassBattleFrameMinimapWidget(const FObjectInitia
 {
 }
 
+// 组件面板分类只供 UMG 编辑器展示。
 #if WITH_EDITOR
 const FText UMassBattleFrameMinimapWidget::GetPaletteCategory()
 {
@@ -73,6 +68,7 @@ const FText UMassBattleFrameMinimapWidget::GetPaletteCategory()
 
 TSharedRef<SWidget> UMassBattleFrameMinimapWidget::RebuildWidget()
 {
+	// 初始化与 Slate 重建共用同一份地图快照，先执行的一方创建它。
 	if (!RenderData.IsValid())
 	{
 		RenderData = MakeShared<FMassBattleMinimapRenderData, ESPMode::ThreadSafe>();
@@ -83,8 +79,10 @@ TSharedRef<SWidget> UMassBattleFrameMinimapWidget::RebuildWidget()
 
 void UMassBattleFrameMinimapWidget::ReleaseSlateResources(const bool bReleaseChildren)
 {
+	DisconnectMinimap();
 	Super::ReleaseSlateResources(bReleaseChildren);
 	RuntimeSlateWidget.Reset();
+	// 渲染资源只在 Slate 控件存续期间挂接到场景。
 	if (RenderData.IsValid())
 	{
 		RenderData->Release_GameThread();
@@ -101,57 +99,71 @@ void UMassBattleFrameMinimapWidget::NativeConstruct()
 
 void UMassBattleFrameMinimapWidget::NativeDestruct()
 {
-	StopUpdateTimer();
-	bIsSuccessfullyInitialized = false;
+	DisconnectMinimap();
 	Super::NativeDestruct();
 }
 
 bool UMassBattleFrameMinimapWidget::InitializeMassBattleFrameMinimap()
 {
-	const bool bHasMapRegion = ResolveMapRegion();
+	DisconnectMinimap();
+	// 编辑器预览没有正在运行的战场，不订阅模拟帧。
+	if (IsDesignTime() || !ResolveMapRegion())
+	{
+		return false;
+	}
+	// 初始化与 Slate 重建共用同一份地图快照，先执行的一方创建它。
 	if (!RenderData.IsValid())
 	{
 		RenderData = MakeShared<FMassBattleMinimapRenderData, ESPMode::ThreadSafe>();
 	}
-	bIsSuccessfullyInitialized = bHasMapRegion && RenderData.IsValid();
-	RestartUpdateTimer();
-	return bIsSuccessfullyInitialized && PushMassBattleFrameMinimapFrame();
+	Filter = GetWorld()->GetSubsystem<UMassBattleFogRenderSubsystem>();
+	Battle = GetWorld()->GetSubsystem<UMassBattleSubsystem>();
+	Filter->OnMinimapSnapshotReady.AddUObject(this, &ThisClass::UploadSnapshot);
+	Battle->MassBattleTick.AddUniqueDynamic(this, &ThisClass::HandleBattleFrame);
+	bIsSuccessfullyInitialized = true;
+	return PushMassBattleFrameMinimapFrame();
+}
+
+void UMassBattleFrameMinimapWidget::DisconnectMinimap()
+{
+	// UMG 也会在战场世界销毁之后释放 Slate 资源。
+	if (Filter.IsValid()) Filter->OnMinimapSnapshotReady.RemoveAll(this);
+	// 控件移除后不再为它采集单位。
+	if (Battle.IsValid()) Battle->MassBattleTick.RemoveDynamic(this, &ThisClass::HandleBattleFrame);
+	Filter.Reset();
+	Battle.Reset();
+	bIsSuccessfullyInitialized = false;
+}
+
+void UMassBattleFrameMinimapWidget::HandleBattleFrame(float StepSeconds, int32 Tick)
+{
+	// 更新率 0 仅响应显式刷新。自动刷新由逻辑帧产生，多个控件共享一次采集。
+	if (UpdateRateHz > 0.0f && UE::FogOfWar::IsSampleFrame(Tick, StepSeconds, UpdateRateHz))
+	{
+		PushMassBattleFrameMinimapFrame();
+	}
 }
 
 bool UMassBattleFrameMinimapWidget::PushMassBattleFrameMinimapFrame()
 {
-	if (!bIsSuccessfullyInitialized)
-	{
-		return false;
-	}
+	// 蓝图在控件挂接前写入的参数由首次快照一起提交。
+	if (!bIsSuccessfullyInitialized) return false;
+	bSnapshotRequested = true;
+	Filter->RequestMinimapSnapshotCollection();
+	return true;
+}
 
+void UMassBattleFrameMinimapWidget::UploadSnapshot(FMassBattleMinimapSnapshotRef Snapshot)
+{
+	const UMassBattleFogRenderSubsystem* RenderFilter = Filter.Get();
+	// 各小地图独立决定刷新频率，切换观察阵营或视野规则时所有地图必须同步换图。
+	if (!bSnapshotRequested && DisplayedVisionRevision == RenderFilter->GetVisionRevision()) return;
+	bSnapshotRequested = false;
+	DisplayedVisionRevision = RenderFilter->GetVisionRevision();
 	const double StartSeconds = FPlatformTime::Seconds();
-	UWorld* World = GetWorld();
-	UMassBattleFogRenderSubsystem* RenderFilter = World ? World->GetSubsystem<UMassBattleFogRenderSubsystem>() : nullptr;
-	if (!RenderData.IsValid() || !RenderFilter)
-	{
-		return false;
-	}
-
-	FMassBattleMinimapUploadData UploadData;
-
-	int32 FriendlySourceCount = 0;
-	RenderFilter->CopyLatestMinimapSnapshot(
-		UploadData.Units,
-		FriendlySourceCount,
-		UploadData.FogVisibleMarkers);
-	UploadData.UnitCount = UploadData.Units.Num();
-	UploadData.VisionSourceCount = FMath::Clamp(FriendlySourceCount, 0, UploadData.UnitCount);
-	RenderFilter->RequestMinimapSnapshotCollection();
-
-	// Attack exposure adds only the attacking unit marker. It never writes the
-	// minimap visibility stencil and therefore cannot reveal nearby terrain/units.
-	TArray<FVector4f> AttackRevealMarkers;
-	RenderFilter->CollectAttackRevealMarkers(
-		World ? World->GetTimeSeconds() : 0.0,
-		AttackRevealMarkers);
-	UploadData.FogVisibleMarkers.Append(MoveTemp(AttackRevealMarkers));
+	FMassBattleMinimapUploadData UploadData(MoveTemp(Snapshot));
 	const bool bSceneFogActive = RenderFilter->IsConfiguredActive();
+	// 小地图开雾半径跟随当前战场的视野配置。
 	if (bSceneFogActive)
 	{
 		VisionRadiusUU = RenderFilter->GetVisionRadiusUU();
@@ -177,12 +189,12 @@ bool UMassBattleFrameMinimapWidget::PushMassBattleFrameMinimapFrame()
 
 	LastPerfStats.CpuAgentTraversalCount = 0;
 	LastPerfStats.ParameterPushMs = static_cast<float>((FPlatformTime::Seconds() - StartSeconds) * 1000.0);
-	return true;
 }
 
 void UMassBattleFrameMinimapWidget::ApplyBaseMapTextureFromConfig()
 {
 	UWorld* World = GetWorld();
+	// UMG 设计预览没有运行中的地图，沿用控件预览内容。
 	if (!World)
 	{
 		return;
@@ -192,6 +204,7 @@ void UMassBattleFrameMinimapWidget::ApplyBaseMapTextureFromConfig()
 	UUserWidget* ParentWidget = ParentTree
 		? Cast<UUserWidget>(ParentTree->GetOuter())
 		: nullptr;
+	// 底图属于外层 HUD，独立预览不替换其底图资源。
 	if (!ParentWidget || !ParentWidget->WidgetTree)
 	{
 		UE_LOG(LogTemp, Error,
@@ -201,6 +214,7 @@ void UMassBattleFrameMinimapWidget::ApplyBaseMapTextureFromConfig()
 	}
 
 	UImage* BaseMapImage = ParentWidget->WidgetTree->FindWidget<UImage>(TEXT("ImageBaseMap"));
+	// 只有提供底图槽的 HUD 才加载地图背景。
 	if (!BaseMapImage)
 	{
 		UE_LOG(LogTemp, Error,
@@ -215,6 +229,7 @@ void UMassBattleFrameMinimapWidget::ApplyBaseMapTextureFromConfig()
 	BaseMapImage->SetBrushFromTexture(nullptr, false);
 
 	const FString IniPath = GetMinimapBackgroundPath(World);
+	// 未配置专用底图的地图使用 HUD 自带背景。
 	if (!FPaths::FileExists(IniPath))
 	{
 		UE_LOG(LogTemp, Log,
@@ -229,6 +244,7 @@ void UMassBattleFrameMinimapWidget::ApplyBaseMapTextureFromConfig()
 	const FString CanonicalMapPath =
 		MassBattleMapProfilePaths::GetCanonicalMapPackagePath(World);
 	FString ProfileMapPath;
+	// 禁止把另一张地图的地形底图套到当前地图。
 	if (!IniFile.GetString(
 			MinimapBackgroundSection,
 			TEXT("MapPackagePath"),
@@ -243,6 +259,7 @@ void UMassBattleFrameMinimapWidget::ApplyBaseMapTextureFromConfig()
 	}
 
 	FString TexturePath;
+	// 背景贴图是可选项，未指定时使用 HUD 画刷。
 	if (!IniFile.GetString(
 			MinimapBackgroundSection,
 			TEXT("Texture"),
@@ -253,6 +270,7 @@ void UMassBattleFrameMinimapWidget::ApplyBaseMapTextureFromConfig()
 	}
 
 	UTexture2D* BaseMapTexture = Cast<UTexture2D>(FSoftObjectPath(TexturePath).TryLoad());
+	// 地图背景是独立资源，加载失败时保留原有画刷。
 	if (!BaseMapTexture)
 	{
 		UE_LOG(LogTemp, Error,
@@ -274,48 +292,22 @@ void UMassBattleFrameMinimapWidget::LoadConfiguredTeamColors(TArray<FLinearColor
 	FConfigFile IniFile;
 	const FString IniPath = GetMinimapColorPath(GetWorld());
 	FLinearColor ConfiguredDefaultTeamColor = DefaultTeamColor;
-	if (FPaths::FileExists(IniPath))
-	{
-		IniFile.Read(IniPath);
-		ReadMinimapColor(IniFile, TEXT("DefaultTeamColor"), ConfiguredDefaultTeamColor);
-	}
-
-	// DynamicParams0.W contributes only ten Team-ID bits. Filling the complete lookup
-	// makes every missing TeamColorN entry resolve to the configured default color.
+	IniFile.Read(IniPath);
+	ReadMinimapColor(IniFile, TEXT("DefaultTeamColor"), ConfiguredDefaultTeamColor);
+	// Team IDs occupy ten bits. Unspecified slots inherit the profile colour.
 	OutTeamColors.Init(ConfiguredDefaultTeamColor, TeamIdLookupSize);
-	if (!FPaths::FileExists(IniPath))
+	int32 TeamColorCount = TeamIdLookupSize;
+	IniFile.GetInt(MinimapColorSection, TEXT("TeamColorCount"), TeamColorCount);
+	const int32 End = FMath::Min(TeamColorCount, TeamIdLookupSize);
+	for (int32 Index = 0; Index < End; ++Index)
 	{
-		return;
-	}
-
-	int32 TeamColorCount = 0;
-	if (!IniFile.GetInt(MinimapColorSection, TEXT("TeamColorCount"), TeamColorCount))
-	{
-		for (int32 Index = 0; Index < TeamIdLookupSize; ++Index)
-		{
-			FString UnusedValue;
-			if (IniFile.GetString(MinimapColorSection, *FString::Printf(TEXT("TeamColor%d"), Index), UnusedValue))
-			{
-				TeamColorCount = Index + 1;
-			}
-		}
-	}
-
-	TeamColorCount = FMath::Clamp(TeamColorCount, 0, TeamIdLookupSize);
-	for (int32 Index = 0; Index < TeamColorCount; ++Index)
-	{
-		FLinearColor TeamColor = ConfiguredDefaultTeamColor;
-		if (ReadMinimapColor(IniFile, *FString::Printf(TEXT("TeamColor%d"), Index), TeamColor))
-		{
-			OutTeamColors[Index] = TeamColor;
-		}
+		ReadMinimapColor(IniFile, *FString::Printf(TEXT("TeamColor%d"), Index), OutTeamColors[Index]);
 	}
 }
 
 void UMassBattleFrameMinimapWidget::SetUpdateRateHz(const float InUpdateRateHz)
 {
 	UpdateRateHz = FMath::Max(0.0f, InUpdateRateHz);
-	RestartUpdateTimer();
 }
 
 void UMassBattleFrameMinimapWidget::SetMinimapResolution(const int32 InResolution)
@@ -344,10 +336,12 @@ void UMassBattleFrameMinimapWidget::SetUnitRadiusUU(const float InRadiusUU)
 
 void UMassBattleFrameMinimapWidget::CommitTeamColors(const TConstArrayView<FLinearColor> InTeamColors)
 {
+	// 场景与小地图共享十位阵营编号，颜色表必须覆盖整个编号域。
 	if (InTeamColors.Num() != TeamIdLookupSize)
 	{
 		return;
 	}
+	// 渲染资源只在 Slate 控件存续期间挂接到场景。
 	if (RenderData.IsValid())
 	{
 		BindMassBattleTeamColorsToScene(GetWorld() ? GetWorld()->Scene : nullptr, RenderData);
@@ -358,6 +352,7 @@ void UMassBattleFrameMinimapWidget::CommitTeamColors(const TConstArrayView<FLine
 bool UMassBattleFrameMinimapWidget::ResolveMapRegion()
 {
 	UWorld* World = GetWorld();
+	// UMG 设计预览没有运行中的地图，沿用控件预览内容。
 	if (!World)
 	{
 		return false;
@@ -366,12 +361,8 @@ bool UMassBattleFrameMinimapWidget::ResolveMapRegion()
 	for (TActorIterator<AMapRegion> It(World); It; ++It)
 	{
 		const AMapRegion* Region = *It;
-		if (!Region || !Region->RegionComponent)
-		{
-			continue;
-		}
-
 		const FVector Extent = Region->RegionComponent->GetScaledBoxExtent();
+		// 有覆盖面积的场景区域优先于地图配置中的范围。
 		if (Extent.X > 0.0f && Extent.Y > 0.0f)
 		{
 			MapRegionTransform = Region->RegionComponent->GetComponentTransform();
@@ -394,34 +385,4 @@ bool UMassBattleFrameMinimapWidget::ResolveMapRegion()
 	MapRegionTransform = FTransform(FRotator::ZeroRotator, FVector(OriginX + SizeX * 0.5f, OriginY + SizeY * 0.5f, 0.0f));
 	MapWorldSize = FVector2D(FMath::Max(1.0f, SizeX), FMath::Max(1.0f, SizeY));
 	return true;
-}
-
-void UMassBattleFrameMinimapWidget::RestartUpdateTimer()
-{
-	StopUpdateTimer();
-	UWorld* World = GetWorld();
-	if (!World || UpdateRateHz <= 0.0f || !bIsSuccessfullyInitialized)
-	{
-		return;
-	}
-
-	World->GetTimerManager().SetTimer(
-		UpdateTimerHandle,
-		this,
-		&UMassBattleFrameMinimapWidget::HandleUpdateTimer,
-		1.0f / UpdateRateHz,
-		true);
-}
-
-void UMassBattleFrameMinimapWidget::HandleUpdateTimer()
-{
-	PushMassBattleFrameMinimapFrame();
-}
-
-void UMassBattleFrameMinimapWidget::StopUpdateTimer()
-{
-	if (UWorld* World = GetWorld())
-	{
-		World->GetTimerManager().ClearTimer(UpdateTimerHandle);
-	}
 }

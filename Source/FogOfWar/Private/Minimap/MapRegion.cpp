@@ -29,6 +29,7 @@ namespace
 	bool ExportDefaultMinimapColorsIfMissing(const UWorld* World)
 	{
 		const FString IniPath = GetMinimapColorsIniPath(World);
+		// 导出地图时保留已有配置中的自定义颜色。
 		if (FPaths::FileExists(IniPath))
 		{
 			return true;
@@ -143,6 +144,7 @@ void AMapRegion::OnConstruction(const FTransform& Transform)
 	ExportMapRegion();
 }
 
+// 在编辑器内调整地图区域时同步导出地图配置。
 #if WITH_EDITOR
 void AMapRegion::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
@@ -155,11 +157,6 @@ void AMapRegion::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEv
 
 void AMapRegion::UpdateVisuals()
 {
-	if (!RegionComponent || !OverflowComponent)
-	{
-		return;
-	}
-
 	OverflowComponent->SetUsingAbsoluteScale(true);
 	OverflowComponent->SetWorldScale3D(FVector::OneVector);
 
@@ -175,13 +172,9 @@ bool AMapRegion::BuildMapRegionValues(
 	FVector2D& OutGridSize,
 	float& OutMapOverflowUU) const
 {
-	if (!RegionComponent)
-	{
-		return false;
-	}
-
 	const FVector RegionCenter = RegionComponent->GetComponentLocation();
 	const FVector RegionExtent = RegionComponent->GetScaledBoxExtent();
+	// 没有平面面积的区域无法定义地图比例。
 	if (RegionExtent.X <= 0.0f || RegionExtent.Y <= 0.0f)
 	{
 		return false;
@@ -199,6 +192,7 @@ bool AMapRegion::ExportMapRegion() const
 	FVector2D GridOrigin = FVector2D::ZeroVector;
 	FVector2D GridSize = FVector2D::ZeroVector;
 	float OverflowUU = 0.0f;
+	// 未划定地图范围时不覆盖已导出的地图配置。
 	if (!BuildMapRegionValues(GridOrigin, GridSize, OverflowUU))
 	{
 		return false;

@@ -5,6 +5,7 @@
 
 #include "CoreMinimal.h"
 #include "Mass/EntityHandle.h"
+#include "MassBattleMinimapSnapshot.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "EngineDefines.h"
 #include "MassBattleFogRenderSubsystem.generated.h"
@@ -67,46 +68,26 @@ public:
 		const FVector& WorldLocation,
 		bool bAttackRevealed) const;
 
+	// 供已经完成窗口裁剪和阵营分类的 Mass 处理器使用。
+	uint8 GetVisibilityInWindow(bool bFriendly, const FVector& WorldLocation, bool bAttackRevealed) const;
+
 	/** Cheap camera-window bounds test for last-known building snapshots. */
 	bool IsInsideRenderWindow(const FVector& WorldLocation) const;
 
 	bool IsFriendlyTeam(int32 TeamIndex) const;
 
-	// The scene controller requests a source snapshot at its own update rate.
-	// Source membership is rebuilt with the low-frequency camera/logic filter;
-	// its compact position/velocity set is sampled independently at scene rate.
-	void RequestVisionSourceCollection();
-	/** Consumed at the scene cadence; does not consume the low-frequency membership refresh. */
-	bool ConsumeVisionSourceSampleRequest(uint32& OutCollectionRevision);
-	bool ConsumeVisionSourceCollectionRequest(uint32& OutCollectionRevision);
+	// 同一逻辑帧的地图移动、阵营变化和自动刷新只触发一次采集。
+	void RequestVisionSourceCollection() { bVisionSourceCollectionRequested = true; }
+	bool ConsumeVisionSourceCollectionRequest();
 	bool ShouldCollectVisionSource(const FVector& WorldLocation) const;
-	// Each packed source is XY position + XY velocity. The renderer extrapolates
-	// this 24 Hz snapshot on the GPU, so the scene edge moves every render frame.
-	void PublishVisionSources(
-		TArray<FVector4f>&& InSources,
-		uint32 CollectionRevision,
-		double SourceWorldTimeSeconds);
-	uint32 CopyLatestVisionSources(
-		TArray<FVector4f>& OutSources,
-		uint32& OutCollectionRevision,
-		double& OutSourceWorldTimeSeconds) const;
-	uint32 GetVisionCollectionRevision() const { return VisionCollectionRevision; }
+	/** Optional game-provided snapshot. Standalone fog uses its own Mass query. */
+	TFunction<bool(const UMassBattleFogRenderSubsystem&, TArray<FVector4f>&)> SampleWorldVision;
+	TDelegate<void(TArray<FVector4f>, double)> OnVisionSourcesReady;
 
-	// The minimap requests one narrow all-world read-only snapshot at 3 Hz, with
-	// actual non-hostile vision providers stored as a prefix, so the widget never
-	// reads scene-culled Niagara batches or queries Mass.
-	void RequestMinimapSnapshotCollection();
+	uint32 GetVisionRevision() const { return VisionRevision; }
+	void RequestMinimapSnapshotCollection() { bMinimapSnapshotCollectionRequested = true; }
 	bool ConsumeMinimapSnapshotCollectionRequest();
-	void PublishMinimapSnapshot(
-		TArray<FVector4f>&& InVisionSourceUnits,
-		TArray<FVector4f>&& InFriendlyNonVisionUnits,
-		TArray<FVector4f>&& InOtherUnits,
-		TArray<FVector4f>&& InFogVisibleUnits);
-	uint32 CopyLatestMinimapSnapshot(
-		TArray<FVector4f>& OutUnits,
-		int32& OutFriendlySourceCount,
-		TArray<FVector4f>& OutFogVisibleUnits) const;
-
+	TMulticastDelegate<void(FMassBattleMinimapSnapshotRef)> OnMinimapSnapshotReady;
 	/** One lock/batch for attackers gathered by all parallel render chunks. */
 	void NotifyAttackReveals(TConstArrayView<FMassBattleFogAttackRevealObservation> Observations, double WorldTimeSeconds);
 	void PruneExpiredAttackReveals(double WorldTimeSeconds);
@@ -114,7 +95,7 @@ public:
 
 	// Iterates active attack events, never the unit population. Returned samples
 	// are XYZ plus bit-cast team id in W for one-unit minimap markers only.
-	void CollectAttackRevealMarkers(double WorldTimeSeconds, TArray<FVector4f>& OutMarkers);
+	void AppendAttackRevealMarkers(double WorldTimeSeconds, TArray<FVector4f>& OutMarkers);
 
 	/** Latest replacement-renderer workload, published once per render frame. */
 	void PublishAgentRenderWorkload(int32 InActiveProxyCount, int32 InUploadedElementCount)
@@ -160,9 +141,6 @@ private:
 
 	TArray<uint8> VisibilityStateCells;
 	TArray<uint32> FriendlyTeamMaskWords;
-	TArray<FVector4f> LatestVisionSources;
-	TArray<FVector4f> LatestMinimapUnits;
-	TArray<FVector4f> LatestMinimapFogVisibleUnits;
 	TMap<FMassEntityHandle, FAttackRevealState> AttackReveals;
 
 	FVector2D MaskWorldMin = FVector2D::ZeroVector;
@@ -181,15 +159,9 @@ private:
 	int32 ViewingTeamIndex = 1;
 	uint32 MaskGeneration = 0;
 	uint32 RenderWorkSetRevision = 1;
-	uint32 VisionSourceGeneration = 0;
-	uint32 VisionCollectionRevision = 1;
-	uint32 LatestVisionCollectionRevision = 0;
-	double LatestVisionSourceWorldTimeSeconds = 0.0;
-	uint32 MinimapSnapshotGeneration = 0;
-	int32 LatestMinimapFriendlySourceCount = 0;
+	uint32 VisionRevision = 1;
 	int32 ActiveProxyCount = 0;
 	int32 UploadedElementCount = 0;
-	bool bVisionSourceSampleRequested = false;
 	bool bVisionSourceCollectionRequested = false;
 	bool bMinimapSnapshotCollectionRequested = false;
 	bool bActive = false;

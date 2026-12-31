@@ -5,31 +5,10 @@
 
 #include "CoreMinimal.h"
 #include "RHIUtilities.h"
+#include "RHIGPUReadback.h"
 #include "SceneViewExtension.h"
 
 class FTextureRenderTargetResource;
-class FRHIGPUTextureReadback;
-
-struct FMassBattleFrameFogMaskReadbackData
-{
-	TArray<uint8> VisibilityStates;
-	FIntPoint Dimensions = FIntPoint::ZeroValue;
-	FVector2D WorldMin = FVector2D::ZeroVector;
-	FVector2D CellSize = FVector2D(1.0, 1.0);
-};
-
-/** Lock-protected one-frame mailbox between the render and game threads. */
-class FMassBattleFrameFogMaskReadbackMailbox final
-{
-public:
-	void Publish_RenderThread(FMassBattleFrameFogMaskReadbackData&& InData);
-	bool Consume_GameThread(FMassBattleFrameFogMaskReadbackData& OutData);
-
-private:
-	FCriticalSection CriticalSection;
-	FMassBattleFrameFogMaskReadbackData PendingData;
-	bool bHasPendingData = false;
-};
 
 /**
  * One compact upload shared by the high-resolution scene mask and the
@@ -48,11 +27,9 @@ struct FMassBattleFrameFogSceneUploadData
 	double UploadWorldTimeSeconds = 0.0;
 	FVector2D WorldMaskMin = FVector2D::ZeroVector;
 	FVector2D WorldMaskSize = FVector2D(1.0, 1.0);
-	FVector2D WorldMaskCellSize = FVector2D(1.0, 1.0);
 	FIntPoint WorldMaskDimensions = FIntPoint::ZeroValue;
 	FTextureRenderTargetResource* WorldMaskResource = nullptr;
-	TSharedPtr<FMassBattleFrameFogMaskReadbackMailbox, ESPMode::ThreadSafe> ReadbackMailbox;
-	bool bUpdateLogicMask = false;
+	TUniqueFunction<void(TArray<uint8>&&)> OnMaskReady;
 	bool bEnabled = false;
 	bool bDebug = false;
 	bool bDebugRevealAll = false;
@@ -87,16 +64,18 @@ private:
 		const FSceneView& View,
 		const FPostProcessMaterialInputs& Inputs);
 
-	void Upload_RenderThread(FRHICommandListImmediate& RHICmdList, const FMassBattleFrameFogSceneUploadData& UploadData);
+	void Upload_RenderThread(FRHICommandListImmediate& RHICmdList, FMassBattleFrameFogSceneUploadData& UploadData);
 	void Release_RenderThread();
 	void ResolvePendingReadback_RenderThread();
 
 	FReadBuffer VisionSourcePositionBuffer;
-	TUniquePtr<FRHIGPUTextureReadback> VisibilityStateReadback;
-	TSharedPtr<FMassBattleFrameFogMaskReadbackMailbox, ESPMode::ThreadSafe> ReadbackMailbox_RenderThread;
-	FIntPoint ReadbackDimensions_RenderThread = FIntPoint::ZeroValue;
-	FVector2D ReadbackWorldMin_RenderThread = FVector2D::ZeroVector;
-	FVector2D ReadbackCellSize_RenderThread = FVector2D(1.0, 1.0);
+	struct FMaskCopy
+	{
+		TUniquePtr<FRHIGPUTextureReadback> Texture;
+		FIntPoint Dimensions;
+		TUniqueFunction<void(TArray<uint8>&&)> OnReady;
+	};
+	TArray<FMaskCopy> PendingCopies;
 	uint32 SourceCount_RenderThread = 0;
 	float VisionRadiusUU_RenderThread = 1024.0f;
 	float VisionPredictionSeconds_RenderThread = 0.0f;

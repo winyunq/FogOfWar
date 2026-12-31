@@ -6,6 +6,12 @@
 #include "FogOfWarModule.h"
 namespace
 {
+	void AdvanceFogRevision(uint32& Revision)
+	{
+		// 渲染工作集保留版本 0 表示尚未发布。
+		if (++Revision == 0) ++Revision;
+	}
+
 	void BuildFriendlyTeamMask(
 		const int32 ViewingTeamIndex,
 		const TConstArrayView<int32> FriendlyTeamIndices,
@@ -17,6 +23,7 @@ namespace
 
 		auto AddFriendlyTeam = [&OutMaskWords, &OutFriendlyTeamCount](const int32 TeamIndex)
 		{
+			// 旁观和未分配阵营不贡献共享视野。
 			if (TeamIndex < 0 || TeamIndex >= UMassBattleFogRenderSubsystem::TeamCount)
 			{
 				return;
@@ -25,6 +32,7 @@ namespace
 			const uint32 Team = static_cast<uint32>(TeamIndex);
 			uint32& Word = OutMaskWords[Team >> 5u];
 			const uint32 Bit = 1u << (Team & 31u);
+			// 同一队伍即使同时列为本方和友军，也只贡献一次视野计数。
 			if ((Word & Bit) == 0u)
 			{
 				Word |= Bit;
@@ -58,30 +66,23 @@ bool UMassBattleFogRenderSubsystem::SetFriendlyTeamMask(const TConstArrayView<in
 
 void UMassBattleFogRenderSubsystem::SetViewingTeamIndices(const TArray<int32>& InViewingTeamIndices)
 {
+	// 同盟关系没变时保留当前遮罩与已收集样本。
 	if (!SetFriendlyTeamMask(InViewingTeamIndices))
 	{
 		return;
 	}
 
+	++VisionRevision;
 	bMaskReady = false;
-	bVisionSourceSampleRequested = true;
-	bVisionSourceCollectionRequested = true;
+	RequestVisionSourceCollection();
 	bMinimapSnapshotCollectionRequested = true;
-	++VisionCollectionRevision;
-	if (VisionCollectionRevision == 0)
-	{
-		++VisionCollectionRevision;
-	}
-	++RenderWorkSetRevision;
-	if (RenderWorkSetRevision == 0)
-	{
-		++RenderWorkSetRevision;
-	}
+	AdvanceFogRevision(RenderWorkSetRevision);
 }
 
 void UMassBattleFogRenderSubsystem::SetLocalPlayerTeamIndex(const int32 InTeamIndex)
 {
 	const int32 NewViewingTeamIndex = FMath::Clamp(InTeamIndex, 0, TeamCount - 1);
+	// 重复设置相同观察阵营时保留已选择的共享视野。
 	if (ViewingTeamIndex == NewViewingTeamIndex)
 	{
 		return;
@@ -105,7 +106,6 @@ void UMassBattleFogRenderSubsystem::Configure(
 	const float InUnitVisibilityConvergenceRateHz,
 	const float InUnitVisibilityRemovalDelay)
 {
-	const bool bWasActive = bActive;
 	const bool bRenderModeChanged = bActive != bInSceneActive
 		|| bDebugRevealAll != bInDebugRevealAll;
 	const float OldVisionRadiusUU = VisionRadiusUU;
@@ -117,12 +117,12 @@ void UMassBattleFogRenderSubsystem::Configure(
 	UnitVisibilityConvergenceRateHz = FMath::Max(0.0f, InUnitVisibilityConvergenceRateHz);
 	UnitVisibilityRemovalDelay = FMath::Max(0.0f, InUnitVisibilityRemovalDelay);
 
-	const bool bVisionDefinitionChanged = !FMath::IsNearlyEqual(OldVisionRadiusUU, VisionRadiusUU);
-	if ((!bWasActive && bActive) || bVisionDefinitionChanged)
+	const bool bVisionDefinitionChanged = OldVisionRadiusUU != VisionRadiusUU || bRenderModeChanged;
+	// 视野半径、全图显示或启停状态改变时，旧遮罩不能再决定单位可见性。
+	if (bVisionDefinitionChanged)
 	{
+		++VisionRevision;
 		bMaskReady = false;
-		bVisionSourceSampleRequested = true;
-		bVisionSourceCollectionRequested = true;
 		bMinimapSnapshotCollectionRequested = true;
 	}
 
@@ -144,24 +144,16 @@ void UMassBattleFogRenderSubsystem::Configure(
 	VisionCollectionWorldMax = NewVisionCollectionWorldMax;
 	RenderCullWorldMin = InRenderCullWorldMin;
 	RenderCullWorldMax = InRenderCullWorldMax;
-	if ((!bWasActive && bActive) || bVisionDefinitionChanged || bVisionCollectionWindowChanged)
+	// 观察窗口或视野定义变化时必须采集新一轮友军位置。
+	if (bVisionDefinitionChanged || bVisionCollectionWindowChanged)
 	{
-		++VisionCollectionRevision;
-		if (VisionCollectionRevision == 0)
-		{
-			++VisionCollectionRevision;
-		}
-		bVisionSourceSampleRequested = true;
-		bVisionSourceCollectionRequested = true;
+		RequestVisionSourceCollection();
 	}
-	if (bRenderModeChanged || bVisionDefinitionChanged
+	// 显示模式或可见范围变化后，渲染器需要重建可绘制单位集。
+	if (bVisionDefinitionChanged
 		|| bVisionCollectionWindowChanged || bRenderCullWindowChanged)
 	{
-		++RenderWorkSetRevision;
-		if (RenderWorkSetRevision == 0)
-		{
-			++RenderWorkSetRevision;
-		}
+		AdvanceFogRevision(RenderWorkSetRevision);
 	}
 
 	// Requested render layout is deliberately not installed here. The CPU keeps
@@ -169,15 +161,10 @@ void UMassBattleFogRenderSubsystem::Configure(
 	// window is being redrawn. UpdateGpuVisibilityStates atomically publishes the
 	// new bytes and their matching layout.
 
+	// 停用迷雾时结束旧观察者的样本和暴露记录。
 	if (!bActive)
 	{
 		AttackReveals.Reset();
-		LatestVisionSources.Reset();
-		LatestMinimapUnits.Reset();
-		LatestMinimapFogVisibleUnits.Reset();
-		LatestVisionCollectionRevision = 0;
-		LatestVisionSourceWorldTimeSeconds = 0.0;
-		bVisionSourceSampleRequested = false;
 		bVisionSourceCollectionRequested = false;
 		VisibilityStateCells.Reset();
 		bMaskReady = false;
@@ -190,25 +177,13 @@ void UMassBattleFogRenderSubsystem::UpdateGpuVisibilityStates(
 	const FVector2D& InWorldMin,
 	const FVector2D& InCellSize)
 {
-	const int64 ExpectedCellCount = static_cast<int64>(InDimensions.X) * static_cast<int64>(InDimensions.Y);
-	if (InDimensions.X <= 0
-		|| InDimensions.Y <= 0
-		|| ExpectedCellCount != InVisibilityStates.Num())
-	{
-		return;
-	}
-
 	MaskDimensions = InDimensions;
 	MaskWorldMin = InWorldMin;
-	MaskCellSize = FVector2D(FMath::Max(1.0, InCellSize.X), FMath::Max(1.0, InCellSize.Y));
+	MaskCellSize = InCellSize;
 	VisibilityStateCells = MoveTemp(InVisibilityStates);
 	bMaskReady = true;
 	++MaskGeneration;
-	++RenderWorkSetRevision;
-	if (RenderWorkSetRevision == 0)
-	{
-		++RenderWorkSetRevision;
-	}
+	AdvanceFogRevision(RenderWorkSetRevision);
 }
 
 uint8 UMassBattleFogRenderSubsystem::GetUnitVisibilityState(
@@ -216,20 +191,30 @@ uint8 UMassBattleFogRenderSubsystem::GetUnitVisibilityState(
 	const FVector& WorldLocation,
 	const bool bAttackRevealed) const
 {
+	// 迷雾关闭时所有单位获得完整可见性。
 	if (!bActive)
 	{
 		return 3u;
 	}
+	// 相机裁剪窗口外的单位不进入本次渲染。
 	if (!IsInsideRequestedCameraWindow(WorldLocation))
 	{
 		return 0u;
 	}
-	if (bDebugRevealAll || IsFriendlyTeam(TeamIndex))
+	return GetVisibilityInWindow(IsFriendlyTeam(TeamIndex), WorldLocation, bAttackRevealed);
+}
+
+uint8 UMassBattleFogRenderSubsystem::GetVisibilityInWindow(
+	const bool bFriendly, const FVector& WorldLocation, const bool bAttackRevealed) const
+{
+	// 本方与盟友始终拥有完整视野，调试全开模式同样处理。
+	if (bDebugRevealAll || bFriendly)
 	{
 		return 3u;
 	}
 
 	uint8 State = 0u;
+	// GPU 交付遮罩前不授予敌方单位地形视野。
 	if (bMaskReady)
 	{
 		const int32 CellIndex = WorldToMaskIndex(WorldLocation);
@@ -240,13 +225,8 @@ uint8 UMassBattleFogRenderSubsystem::GetUnitVisibilityState(
 			: 1u;
 	}
 
-	// Attack exposure and authored permanent visibility reveal only this unit.
-	// They never write the terrain mask and never upgrade true-vision state.
-	if (bAttackRevealed)
-	{
-		State = FMath::Max<uint8>(State, 2u);
-	}
-	return State;
+	// 攻击暴露只抬高当前单位的显示等级，不修改地形遮罩。
+	return FMath::Max<uint8>(State, bAttackRevealed ? 2u : 0u);
 }
 
 bool UMassBattleFogRenderSubsystem::IsInsideRenderWindow(const FVector& WorldLocation) const
@@ -256,6 +236,7 @@ bool UMassBattleFogRenderSubsystem::IsInsideRenderWindow(const FVector& WorldLoc
 
 bool UMassBattleFogRenderSubsystem::IsFriendlyTeam(const int32 TeamIndex) const
 {
+	// 没有参与共享视野的阵营不能凭空成为友军。
 	if (TeamIndex < 0 || TeamIndex >= TeamCount || FriendlyTeamMaskWords.Num() != TeamWordCount)
 	{
 		return false;
@@ -264,26 +245,11 @@ bool UMassBattleFogRenderSubsystem::IsFriendlyTeam(const int32 TeamIndex) const
 	return (FriendlyTeamMaskWords[UnsignedTeam >> 5u] & (1u << (UnsignedTeam & 31u))) != 0u;
 }
 
-void UMassBattleFogRenderSubsystem::RequestVisionSourceCollection()
+bool UMassBattleFogRenderSubsystem::ConsumeVisionSourceCollectionRequest()
 {
-	bVisionSourceSampleRequested = true;
-	bVisionSourceCollectionRequested = true;
-}
-
-bool UMassBattleFogRenderSubsystem::ConsumeVisionSourceSampleRequest(uint32& OutCollectionRevision)
-{
-	const bool bWasRequested = bVisionSourceSampleRequested;
-	bVisionSourceSampleRequested = false;
-	OutCollectionRevision = bWasRequested ? VisionCollectionRevision : 0;
-	return bWasRequested;
-}
-
-bool UMassBattleFogRenderSubsystem::ConsumeVisionSourceCollectionRequest(uint32& OutCollectionRevision)
-{
-	const bool bWasRequested = bVisionSourceCollectionRequested;
+	const bool bRequested = bVisionSourceCollectionRequested;
 	bVisionSourceCollectionRequested = false;
-	OutCollectionRevision = bWasRequested ? VisionCollectionRevision : 0;
-	return bWasRequested;
+	return bRequested && OnVisionSourcesReady.IsBound();
 }
 
 bool UMassBattleFogRenderSubsystem::ShouldCollectVisionSource(const FVector& WorldLocation) const
@@ -295,70 +261,19 @@ bool UMassBattleFogRenderSubsystem::ShouldCollectVisionSource(const FVector& Wor
 		&& WorldLocation.Y - Radius <= VisionCollectionWorldMax.Y;
 }
 
-void UMassBattleFogRenderSubsystem::PublishVisionSources(
-	TArray<FVector4f>&& InSources,
-	const uint32 CollectionRevision,
-	const double SourceWorldTimeSeconds)
-{
-	LatestVisionSources = MoveTemp(InSources);
-	LatestVisionCollectionRevision = CollectionRevision;
-	LatestVisionSourceWorldTimeSeconds = SourceWorldTimeSeconds;
-	++VisionSourceGeneration;
-}
-
-uint32 UMassBattleFogRenderSubsystem::CopyLatestVisionSources(
-	TArray<FVector4f>& OutSources,
-	uint32& OutCollectionRevision,
-	double& OutSourceWorldTimeSeconds) const
-{
-	OutSources = LatestVisionSources;
-	OutCollectionRevision = LatestVisionCollectionRevision;
-	OutSourceWorldTimeSeconds = LatestVisionSourceWorldTimeSeconds;
-	return VisionSourceGeneration;
-}
-
-void UMassBattleFogRenderSubsystem::RequestMinimapSnapshotCollection()
-{
-	bMinimapSnapshotCollectionRequested = true;
-}
-
 bool UMassBattleFogRenderSubsystem::ConsumeMinimapSnapshotCollectionRequest()
 {
 	const bool bWasRequested = bMinimapSnapshotCollectionRequested;
 	bMinimapSnapshotCollectionRequested = false;
-	return bWasRequested;
-}
-
-void UMassBattleFogRenderSubsystem::PublishMinimapSnapshot(
-	TArray<FVector4f>&& InVisionSourceUnits,
-	TArray<FVector4f>&& InFriendlyNonVisionUnits,
-	TArray<FVector4f>&& InOtherUnits,
-	TArray<FVector4f>&& InFogVisibleUnits)
-{
-	LatestMinimapFriendlySourceCount = InVisionSourceUnits.Num();
-	InVisionSourceUnits.Append(MoveTemp(InFriendlyNonVisionUnits));
-	InVisionSourceUnits.Append(MoveTemp(InOtherUnits));
-	LatestMinimapUnits = MoveTemp(InVisionSourceUnits);
-	LatestMinimapFogVisibleUnits = MoveTemp(InFogVisibleUnits);
-	++MinimapSnapshotGeneration;
-}
-
-uint32 UMassBattleFogRenderSubsystem::CopyLatestMinimapSnapshot(
-	TArray<FVector4f>& OutUnits,
-	int32& OutFriendlySourceCount,
-	TArray<FVector4f>& OutFogVisibleUnits) const
-{
-	OutUnits = LatestMinimapUnits;
-	OutFriendlySourceCount = LatestMinimapFriendlySourceCount;
-	OutFogVisibleUnits = LatestMinimapFogVisibleUnits;
-	return MinimapSnapshotGeneration;
+	return bWasRequested && OnMinimapSnapshotReady.IsBound();
 }
 
 void UMassBattleFogRenderSubsystem::NotifyAttackReveals(
 	const TConstArrayView<FMassBattleFogAttackRevealObservation> Observations,
 	const double WorldTimeSeconds)
 {
-	if (!bActive || AttackRevealDuration <= 0.0f || Observations.IsEmpty())
+	// 关闭迷雾或将暴露时长设为零时不建立暴露记录。
+	if (!bActive || AttackRevealDuration <= 0.0f)
 	{
 		return;
 	}
@@ -376,6 +291,7 @@ void UMassBattleFogRenderSubsystem::PruneExpiredAttackReveals(const double World
 {
 	for (auto It = AttackReveals.CreateIterator(); It; ++It)
 	{
+		// 暴露时间结束后，标记在场景和小地图中同时失效。
 		if (It.Value().ExpiresAtWorldTime < WorldTimeSeconds)
 		{
 			It.RemoveCurrent();
@@ -388,13 +304,13 @@ bool UMassBattleFogRenderSubsystem::IsAttackRevealActive(const FMassEntityHandle
 	return AttackReveals.Contains(Entity);
 }
 
-void UMassBattleFogRenderSubsystem::CollectAttackRevealMarkers(
+void UMassBattleFogRenderSubsystem::AppendAttackRevealMarkers(
 	const double WorldTimeSeconds,
 	TArray<FVector4f>& OutMarkers)
 {
-	OutMarkers.Reset();
 	for (auto It = AttackReveals.CreateIterator(); It; ++It)
 	{
+		// 暴露时间结束后，标记在场景和小地图中同时失效。
 		if (It.Value().ExpiresAtWorldTime < WorldTimeSeconds)
 		{
 			It.RemoveCurrent();
@@ -412,6 +328,7 @@ int32 UMassBattleFogRenderSubsystem::WorldToMaskIndex(const FVector& WorldLocati
 {
 	const int32 X = FMath::FloorToInt((WorldLocation.X - MaskWorldMin.X) / MaskCellSize.X);
 	const int32 Y = FMath::FloorToInt((WorldLocation.Y - MaskWorldMin.Y) / MaskCellSize.Y);
+	// 相机滚动期间，新视口中的单位可落在上一张遮罩之外。
 	if (X < 0 || Y < 0 || X >= MaskDimensions.X || Y >= MaskDimensions.Y)
 	{
 		return INDEX_NONE;

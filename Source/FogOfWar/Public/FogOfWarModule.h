@@ -27,15 +27,4 @@ public:
 	 * @details     当插件被引擎加载时，此函数会被执行，用于执行必要的初始化操作。
 	 */
 	virtual void StartupModule() override;
-
-	/**
-	 * @brief       在模块卸载时调用。
-	 * @details     当插件被引擎卸载或引擎关闭时，此函数会被执行，用于执行清理操作。
-	 */
-	virtual void ShutdownModule() override;
-
-private:
-	void InjectProcessorRegistrationConfig();
-	void AuditProcessorPipeline();
-	FDelegateHandle PostEngineInitHandle;
 };

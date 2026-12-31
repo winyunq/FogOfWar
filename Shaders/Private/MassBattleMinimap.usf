@@ -90,6 +90,7 @@ FUnitVSToPS UnitVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
 	const float2 PixelPosition = CenterPixel + (QuadCorners[VertexID] - 0.5) * DiameterPixels;
 	Output.Position = bValid ? PixelToClip(PixelPosition) : float4(-2.0, -2.0, 0.0, 1.0);
 	float4 TeamColor = bValid ? TeamColors[TeamID] : 0.0.xxxx;
+	// Selected units use the selection highlight instead of the ordinary team tint.
 	if (bSelected)
 	{
 		// Keep the original team hue and marker size, but make selection obvious.

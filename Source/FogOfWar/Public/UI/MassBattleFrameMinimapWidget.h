@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "MassBattleMinimapSnapshot.h"
 #include "Blueprint/UserWidget.h"
 #include "MassBattleFrameMinimapWidget.generated.h"
 
@@ -14,7 +15,7 @@ struct FOGOFWAR_API FMassBattleFrameMinimapPerfStats
 {
 	GENERATED_BODY()
 
-	/** CPU time spent copying the requested compact snapshot and scheduling its GPU upload. */
+	/** CPU time to bind the shared snapshot and queue its GPU upload. */
 	UPROPERTY(BlueprintReadOnly, Category = "FogOfWar|MassBattleFrame Minimap")
 	float ParameterPushMs = 0.0f;
 
@@ -89,6 +90,7 @@ protected:
 	virtual void NativeConstruct() override;
 	virtual void NativeDestruct() override;
 
+// 小地图组件分类只在编辑器中展示。
 #if WITH_EDITOR
 	virtual const FText GetPaletteCategory() override;
 #endif
@@ -133,15 +135,19 @@ protected:
 private:
 	bool ResolveMapRegion();
 	void ApplyBaseMapTextureFromConfig();
-	void HandleUpdateTimer();
-	void RestartUpdateTimer();
-	void StopUpdateTimer();
+	UFUNCTION()
+	void HandleBattleFrame(float StepSeconds, int32 Tick);
+	void UploadSnapshot(FMassBattleMinimapSnapshotRef Snapshot);
+	void DisconnectMinimap();
 
 	FTransform MapRegionTransform = FTransform::Identity;
 	FVector2D MapWorldSize = FVector2D(65536.0f, 65536.0f);
-	FTimerHandle UpdateTimerHandle;
 	TSharedPtr<SMassBattleFrameMinimap> RuntimeSlateWidget;
 	TSharedPtr<FMassBattleMinimapRenderData, ESPMode::ThreadSafe> RenderData;
 
+	TWeakObjectPtr<class UMassBattleFogRenderSubsystem> Filter;
+	TWeakObjectPtr<class UMassBattleSubsystem> Battle;
 	bool bIsSuccessfullyInitialized = false;
+	bool bSnapshotRequested = false;
+	uint32 DisplayedVisionRevision = 0;
 };

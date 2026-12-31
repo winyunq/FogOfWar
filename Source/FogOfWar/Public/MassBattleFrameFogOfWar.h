@@ -8,8 +8,8 @@
 #include "MassBattleFrameFogOfWar.generated.h"
 
 class FMassBattleFrameFogSceneViewExtension;
-class FMassBattleFrameFogMaskReadbackMailbox;
 class UTextureRenderTarget2D;
+class APlayerController;
 
 USTRUCT(BlueprintType)
 struct FOGOFWAR_API FMassBattleFrameFogPerfStats
@@ -120,7 +120,7 @@ protected:
 	bool bDebugRevealAll = false;
 
 	/**
-	 * 0 means update every engine tick. Vision sources and the high-resolution
+	 * 0 means sample every Mass logic frame. Vision sources and the high-resolution
 	 * scene mask default to 24 Hz.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "FogOfWar|MassBattleFrame|Parameters", meta = (ClampMin = "0.0", UIMin = "0.0", Units = "Hz"))
@@ -197,11 +197,23 @@ private:
 	void ConfigureRenderFilter();
 	bool ResolveWorldMaskLayout();
 	void EnsureWorldVisibilityMask();
-	void ConsumeGpuMaskReadback();
-	void SetMassBattleFrameFogArrays();
+	UFUNCTION()
+	void HandleBattleFrame(float StepSeconds, int32 Tick);
+	void UploadVisionSources(TArray<FVector4f> Samples, double SourceWorldTimeSeconds);
+	void ResolveMapBounds();
+	void UpdateGroundCorners(APlayerController* Player);
+	FMatrix CachedViewProjection = FMatrix::Identity;
+	FIntRect CachedViewRect = FIntRect(0, 0, 0, 0);
+	float CachedProjectionPlaneZ = 0.0f;
+	TArray<FVector2D, TInlineAllocator<4>> GroundCorners;
+	TWeakObjectPtr<class AMapRegion> MapRegion;
+	FVector2D MapMinimum = FVector2D::ZeroVector;
+	FVector2D MapMaximum = FVector2D::ZeroVector;
+	TWeakObjectPtr<class UMassBattleFogRenderSubsystem> Filter;
+	TWeakObjectPtr<class UMassBattleSubsystem> Battle;
 
 	TSharedPtr<FMassBattleFrameFogSceneViewExtension, ESPMode::ThreadSafe> SceneViewExtension;
-	TSharedPtr<FMassBattleFrameFogMaskReadbackMailbox, ESPMode::ThreadSafe> MaskReadbackMailbox;
+	uint32 SubmittedVisionRevision = 0;
 
 	FVector2D WorldMaskMin = FVector2D::ZeroVector;
 	FVector2D WorldMaskSize = FVector2D(1.0, 1.0);
@@ -214,7 +226,5 @@ private:
 	bool bForceLogicMaskUpdate = true;
 
 	bool bFogActive = false;
-	double LastParameterPushTime = -TNumericLimits<double>::Max();
-	double LastLogicMaskPushTime = -TNumericLimits<double>::Max();
 	double LastPerformanceLogTime = -TNumericLimits<double>::Max();
 };

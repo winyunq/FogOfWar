@@ -54,6 +54,7 @@ public class FogOfWar : ModuleRules
 				"Slate",
 				"SlateCore",
 				"MassCommon",
+				"MassBattleShader",
 				"UMG", // Needed for UUserWidget
 				"Niagara",
 				// ... add private dependencies that you statically link with here ...	

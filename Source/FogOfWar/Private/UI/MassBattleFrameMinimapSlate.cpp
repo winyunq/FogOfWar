@@ -4,6 +4,7 @@
 
 #include "CommonRenderResources.h"
 #include "GlobalShader.h"
+#include "MassBattleFogUpload.h"
 #include "HAL/PlatformTime.h"
 #include "PipelineStateCache.h"
 #include "DynamicRHI.h"
@@ -41,10 +42,7 @@ namespace
 			SHADER_PARAMETER_SRV(Buffer<float4>, TeamColors)
 		END_SHADER_PARAMETER_STRUCT()
 
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters&) { return true; }
 	};
 
 	class FMassBattleMinimapUnitPS final : public FGlobalShader
@@ -57,10 +55,7 @@ namespace
 		{
 		}
 
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters&) { return true; }
 	};
 
 	class FMassBattleMinimapVisionVS final : public FGlobalShader
@@ -80,10 +75,7 @@ namespace
 			SHADER_PARAMETER_SRV(Buffer<float4>, VisionSources)
 		END_SHADER_PARAMETER_STRUCT()
 
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters&) { return true; }
 	};
 
 	class FMassBattleMinimapVisionPS final : public FGlobalShader
@@ -96,10 +88,7 @@ namespace
 		{
 		}
 
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters&) { return true; }
 	};
 
 	class FMassBattleMinimapFogVS final : public FGlobalShader
@@ -114,10 +103,7 @@ namespace
 			SHADER_PARAMETER(FVector2f, OutputExtent)
 		END_SHADER_PARAMETER_STRUCT()
 
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters&) { return true; }
 	};
 
 	class FMassBattleMinimapFogPS final : public FGlobalShader
@@ -130,10 +116,7 @@ namespace
 			SHADER_PARAMETER(float, FogOpacity)
 		END_SHADER_PARAMETER_STRUCT()
 
-		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-		{
-			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-		}
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters&) { return true; }
 	};
 
 	IMPLEMENT_GLOBAL_SHADER(FMassBattleMinimapUnitVS, "/Plugin/FogOfWar/Private/MassBattleMinimap.usf", "UnitVS", SF_Vertex);
@@ -146,39 +129,6 @@ namespace
 	BEGIN_SHADER_PARAMETER_STRUCT(FMassBattleMinimapPassParameters, )
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
-
-	void InitializeReadBuffer(
-		FRHICommandListImmediate& RHICmdList,
-		FReadBuffer& OutBuffer,
-		const TCHAR* DebugName,
-		const uint32 BytesPerElement,
-		const uint32 NumElements,
-		const EPixelFormat Format,
-		const void* SourceData,
-		const uint32 SourceBytes)
-	{
-		if (NumElements == 0 || SourceBytes == 0 || SourceData == nullptr)
-		{
-			return;
-		}
-
-		const uint32 RequiredBytes = BytesPerElement * NumElements;
-		if (!OutBuffer.Buffer.IsValid() || OutBuffer.NumBytes < RequiredBytes)
-		{
-			OutBuffer.Release();
-			OutBuffer.Initialize(
-				RHICmdList,
-				DebugName,
-				BytesPerElement,
-				FMath::RoundUpToPowerOfTwo(NumElements),
-				Format,
-				BUF_Dynamic);
-		}
-
-		void* Destination = RHICmdList.LockBuffer(OutBuffer.Buffer, 0, SourceBytes, RLM_WriteOnly);
-		FMemory::Memcpy(Destination, SourceData, SourceBytes);
-		RHICmdList.UnlockBuffer(OutBuffer.Buffer);
-	}
 
 	FIntRect GetWidgetRect(
 		const FPaintGeometry& PaintGeometry,
@@ -231,21 +181,18 @@ namespace
 	{
 	public:
 		explicit FMassBattleMinimapSlateElement(
-			TSharedPtr<FMassBattleMinimapRenderData, ESPMode::ThreadSafe> InRenderData)
+			TSharedRef<FMassBattleMinimapRenderData, ESPMode::ThreadSafe> InRenderData)
 			: RenderData(MoveTemp(InRenderData))
 		{
 		}
 
 		void SetPaintGeometry_GameThread(const FPaintGeometry& InPaintGeometry)
 		{
-			if (!IsInGameThread())
-			{
-				return;
-			}
 			TWeakPtr<FMassBattleMinimapSlateElement, ESPMode::ThreadSafe> WeakSelf = AsShared();
 			ENQUEUE_RENDER_COMMAND(FUpdateMassBattleMinimapPaintGeometry)(
 				[WeakSelf, InPaintGeometry](FRHICommandListImmediate& RHICmdList)
 				{
+					// 切换界面可在渲染命令执行前销毁旧地图，只更新仍在显示的画布。
 					if (TSharedPtr<FMassBattleMinimapSlateElement, ESPMode::ThreadSafe> Self = WeakSelf.Pin())
 					{
 						Self->PaintGeometry_RenderThread = InPaintGeometry;
@@ -255,15 +202,12 @@ namespace
 
 		virtual void Draw_RenderThread(FRDGBuilder& GraphBuilder, const FDrawPassInputs& Inputs) override
 		{
-			if (RenderData.IsValid())
-			{
-				RenderData->Draw_RenderThread(GraphBuilder, Inputs, PaintGeometry_RenderThread);
-			}
+			RenderData->Draw_RenderThread(GraphBuilder, Inputs, PaintGeometry_RenderThread);
 		}
 
 	private:
 		FPaintGeometry PaintGeometry_RenderThread;
-		TSharedPtr<FMassBattleMinimapRenderData, ESPMode::ThreadSafe> RenderData;
+		TSharedRef<FMassBattleMinimapRenderData, ESPMode::ThreadSafe> RenderData;
 	};
 }
 
@@ -272,10 +216,6 @@ FMassBattleMinimapRenderData::~FMassBattleMinimapRenderData() = default;
 
 void FMassBattleMinimapRenderData::Upload_GameThread(FMassBattleMinimapUploadData&& UploadData)
 {
-	if (!IsInGameThread())
-	{
-		return;
-	}
 	TSharedRef<FMassBattleMinimapRenderData, ESPMode::ThreadSafe> Self = AsShared();
 	ENQUEUE_RENDER_COMMAND(FUploadMassBattleMinimapData)(
 		[Self, Data = MoveTemp(UploadData)](FRHICommandListImmediate& RHICmdList) mutable
@@ -286,11 +226,6 @@ void FMassBattleMinimapRenderData::Upload_GameThread(FMassBattleMinimapUploadDat
 
 void FMassBattleMinimapRenderData::UploadTeamColors_GameThread(const TConstArrayView<FLinearColor> InTeamColors)
 {
-	if (!IsInGameThread())
-	{
-		return;
-	}
-
 	TArray<FLinearColor> TeamColors(InTeamColors);
 	TSharedRef<FMassBattleMinimapRenderData, ESPMode::ThreadSafe> Self = AsShared();
 	ENQUEUE_RENDER_COMMAND(FUploadMassBattleMinimapTeamColors)(
@@ -302,10 +237,6 @@ void FMassBattleMinimapRenderData::UploadTeamColors_GameThread(const TConstArray
 
 void FMassBattleMinimapRenderData::Release_GameThread()
 {
-	if (!IsInGameThread())
-	{
-		return;
-	}
 	TSharedRef<FMassBattleMinimapRenderData, ESPMode::ThreadSafe> Self = AsShared();
 	ENQUEUE_RENDER_COMMAND(FReleaseMassBattleMinimapData)(
 		[Self](FRHICommandListImmediate& RHICmdList)
@@ -318,36 +249,25 @@ void FMassBattleMinimapRenderData::Upload_RenderThread(
 	FRHICommandListImmediate& RHICmdList,
 	const FMassBattleMinimapUploadData& UploadData)
 {
-	if (!IsInRenderingThread())
-	{
-		return;
-	}
 	static_assert(sizeof(FVector4f) == sizeof(float) * 4, "Unexpected FVector4f storage.");
 	static_assert(sizeof(FLinearColor) == sizeof(float) * 4, "Unexpected FLinearColor storage.");
 
-	const int32 AvailableSourceCount = UploadData.Units.Num();
-	AgentCount_RenderThread = static_cast<uint32>(FMath::Clamp(UploadData.UnitCount, 0, AvailableSourceCount));
-	VisionSourceCount_RenderThread = static_cast<uint32>(FMath::Clamp(UploadData.VisionSourceCount, 0, AvailableSourceCount));
-	FogVisibleCount_RenderThread = static_cast<uint32>(UploadData.FogVisibleMarkers.Num());
+	AgentCount_RenderThread = static_cast<uint32>(UploadData.Snapshot->Units.Num());
+	VisionSourceCount_RenderThread = static_cast<uint32>(UploadData.Snapshot->VisionSourceCount);
+	FogVisibleCount_RenderThread = static_cast<uint32>(UploadData.Snapshot->FogVisibleMarkers.Num());
 
-	InitializeReadBuffer(
+	MassBattleFog::Upload<FVector4f>(
 		RHICmdList,
 		UnitDataBuffer,
 		TEXT("MassBattleMinimap.UnitData"),
-		sizeof(FVector4f),
-		static_cast<uint32>(UploadData.Units.Num()),
 		PF_A32B32G32R32F,
-		UploadData.Units.GetData(),
-		static_cast<uint32>(UploadData.Units.Num() * sizeof(FVector4f)));
-	InitializeReadBuffer(
+		UploadData.Snapshot->Units);
+	MassBattleFog::Upload<FVector4f>(
 		RHICmdList,
 		FogVisibleBuffer,
 		TEXT("MassBattleMinimap.FogVisible"),
-		sizeof(FVector4f),
-		FogVisibleCount_RenderThread,
 		PF_A32B32G32R32F,
-		UploadData.FogVisibleMarkers.GetData(),
-		static_cast<uint32>(UploadData.FogVisibleMarkers.Num() * sizeof(FVector4f)));
+		UploadData.Snapshot->FogVisibleMarkers);
 	MapMin_RenderThread = UploadData.MapMin;
 	MapSize_RenderThread = UploadData.MapSize.ComponentMax(FVector2f(1.0f, 1.0f));
 	LogicalResolution_RenderThread = static_cast<uint32>(FMath::Max(UploadData.LogicalResolution, 1));
@@ -364,29 +284,17 @@ void FMassBattleMinimapRenderData::UploadTeamColors_RenderThread(
 	FRHICommandListImmediate& RHICmdList,
 	TArray<FLinearColor>&& InTeamColors)
 {
-	if (!IsInRenderingThread())
-	{
-		return;
-	}
-
 	TeamColorCount_RenderThread = static_cast<uint32>(InTeamColors.Num());
-	InitializeReadBuffer(
+	MassBattleFog::Upload<FLinearColor>(
 		RHICmdList,
 		TeamColorsBuffer,
 		TEXT("MassBattleMinimap.TeamColors"),
-		sizeof(FLinearColor),
-		TeamColorCount_RenderThread,
 		PF_A32B32G32R32F,
-		InTeamColors.GetData(),
-		static_cast<uint32>(InTeamColors.Num() * sizeof(FLinearColor)));
+		InTeamColors);
 }
 
 void FMassBattleMinimapRenderData::Release_RenderThread()
 {
-	if (!IsInRenderingThread())
-	{
-		return;
-	}
 	AgentCount_RenderThread = 0;
 	VisionSourceCount_RenderThread = 0;
 	FogVisibleCount_RenderThread = 0;
@@ -401,10 +309,7 @@ void FMassBattleMinimapRenderData::Draw_RenderThread(
 	const ICustomSlateElement::FDrawPassInputs& Inputs,
 	const FPaintGeometry& PaintGeometry)
 {
-	if (!IsInRenderingThread())
-	{
-		return;
-	}
+	// Slate 只在本次绘制提供了输出目标时叠加小地图。
 	if (Inputs.OutputTexture == nullptr)
 	{
 		return;
@@ -412,28 +317,12 @@ void FMassBattleMinimapRenderData::Draw_RenderThread(
 
 	const FIntPoint OutputExtent = Inputs.OutputTexture->Desc.Extent;
 	const FIntRect WidgetRect = GetWidgetRect(PaintGeometry, Inputs, OutputExtent);
+	// 小地图移出视口或折叠后，没有可绘制的屏幕区域。
 	if (WidgetRect.Width() <= 0 || WidgetRect.Height() <= 0)
 	{
-		static bool bLoggedEmptyRect = false;
-		if (!bLoggedEmptyRect)
-		{
-			bLoggedEmptyRect = true;
-			UE_LOG(LogTemp, Error, TEXT("MassBattleMinimap: empty Slate draw rect; Output=%dx%d SceneRect=(%d,%d)-(%d,%d)"),
-				OutputExtent.X, OutputExtent.Y,
-				Inputs.SceneViewRect.Min.X, Inputs.SceneViewRect.Min.Y,
-				Inputs.SceneViewRect.Max.X, Inputs.SceneViewRect.Max.Y);
-		}
 		return;
 	}
 
-	static bool bLoggedFirstDraw = false;
-	if (!bLoggedFirstDraw)
-	{
-		bLoggedFirstDraw = true;
-		UE_LOG(LogTemp, Display, TEXT("MassBattleMinimap: Slate GPU draw active; Rect=(%d,%d)-(%d,%d) Output=%dx%d Agents=%u"),
-			WidgetRect.Min.X, WidgetRect.Min.Y, WidgetRect.Max.X, WidgetRect.Max.Y,
-			OutputExtent.X, OutputExtent.Y, AgentCount_RenderThread);
-	}
 	const FVector2f RectMin(static_cast<float>(WidgetRect.Min.X), static_cast<float>(WidgetRect.Min.Y));
 	const FVector2f RectSize(static_cast<float>(WidgetRect.Width()), static_cast<float>(WidgetRect.Height()));
 	const FVector2f OutputExtentF(static_cast<float>(OutputExtent.X), static_cast<float>(OutputExtent.Y));
@@ -483,6 +372,7 @@ void FMassBattleMinimapRenderData::Draw_RenderThread(
 			ERDGPassFlags::Raster,
 			[PassParameters, VSParameters, VertexShader, PixelShader, VisionSourceCount, bCanDrawVision, WidgetRect, OutputExtent](FRDGAsyncTask, FRHICommandList& RHICmdList)
 			{
+				// 本帧没有共享视野的友军时只清空模板，维持全图遮蔽。
 				if (!bCanDrawVision)
 				{
 					return;
@@ -559,6 +449,7 @@ void FMassBattleMinimapRenderData::Draw_RenderThread(
 	// after the fog pass without touching the visibility stencil, so attacks,
 	// permanent units, and remembered buildings never grant terrain vision. A
 	// true-vision normal marker below overwrites the dark marker at the same spot.
+	// 单独绘制雾中允许显示的标记，标记本身不提供周围视野。
 	if (FogVisibleCount_RenderThread > 0
 		&& FogVisibleBuffer.SRV.IsValid()
 		&& TeamColorCount_RenderThread > 0
@@ -617,6 +508,7 @@ void FMassBattleMinimapRenderData::Draw_RenderThread(
 
 	// Final pass: render only stencil 1. This all-world 3 Hz snapshot is independent
 	// of the camera-local Niagara submission set, so scene culling cannot erase map data.
+	// 单位图标使用阵营色表，颜色到达前只画底图和视野。
 	if (bCanDrawUnits)
 	{
 		FMassBattleMinimapPassParameters* PassParameters = GraphBuilder.AllocParameters<FMassBattleMinimapPassParameters>();
@@ -693,8 +585,7 @@ SMassBattleFrameMinimap::~SMassBattleFrameMinimap()
 
 void SMassBattleFrameMinimap::Construct(const FArguments& InArgs)
 {
-	RenderData = InArgs._RenderData;
-	CustomDrawer = MakeShared<FMassBattleMinimapSlateElement, ESPMode::ThreadSafe>(RenderData);
+	CustomDrawer = MakeShared<FMassBattleMinimapSlateElement, ESPMode::ThreadSafe>(InArgs._RenderData.ToSharedRef());
 }
 
 int32 SMassBattleFrameMinimap::OnPaint(
@@ -706,15 +597,9 @@ int32 SMassBattleFrameMinimap::OnPaint(
 	const FWidgetStyle& InWidgetStyle,
 	const bool bParentEnabled) const
 {
-	if (RenderData.IsValid() && AllottedGeometry.GetLocalSize().X > 0.0f && AllottedGeometry.GetLocalSize().Y > 0.0f)
+	// 折叠的小地图不向 Slate 提交绘制批次。
+	if (AllottedGeometry.GetLocalSize().X > 0.0f && AllottedGeometry.GetLocalSize().Y > 0.0f)
 	{
-		static bool bLoggedFirstPaint = false;
-		if (!bLoggedFirstPaint)
-		{
-			bLoggedFirstPaint = true;
-			UE_LOG(LogTemp, Display, TEXT("MassBattleMinimap: Widget paint active; LocalSize=(%.1f,%.1f)"),
-				AllottedGeometry.GetLocalSize().X, AllottedGeometry.GetLocalSize().Y);
-		}
 		FPaintGeometry PaintGeometry = AllottedGeometry.ToPaintGeometry();
 		PaintGeometry.CommitTransformsIfUsingLegacyConstructor();
 		StaticCastSharedPtr<FMassBattleMinimapSlateElement>(CustomDrawer)->SetPaintGeometry_GameThread(PaintGeometry);

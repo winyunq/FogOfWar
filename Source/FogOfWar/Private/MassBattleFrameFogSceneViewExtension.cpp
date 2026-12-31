@@ -6,7 +6,8 @@
 #include "CommonRenderResources.h"
 #include "Engine/TextureRenderTarget.h"
 #include "GlobalShader.h"
-#include "Misc/ScopeLock.h"
+#include "MassBattleFogUpload.h"
+#include "Async/Async.h"
 #include "PipelineStateCache.h"
 #include "PostProcess/PostProcessMaterialInputs.h"
 #include "RenderGraphBuilder.h"
@@ -22,25 +23,6 @@ DEFINE_LOG_CATEGORY_STATIC(LogMassBattleFrameFogScene, Log, All);
 DECLARE_GPU_STAT_NAMED(MassBattleFrameFogComposite, TEXT("MassBattleFrameFog Composite"));
 DECLARE_GPU_STAT_NAMED(MassBattleFrameFogSceneVisualMask, TEXT("MassBattleFrameFog Scene Visual Mask"));
 DECLARE_GPU_STAT_NAMED(MassBattleFrameFogLogicMask, TEXT("MassBattleFrameFog Logic Mask"));
-
-void FMassBattleFrameFogMaskReadbackMailbox::Publish_RenderThread(FMassBattleFrameFogMaskReadbackData&& InData)
-{
-	FScopeLock Lock(&CriticalSection);
-	PendingData = MoveTemp(InData);
-	bHasPendingData = true;
-}
-
-bool FMassBattleFrameFogMaskReadbackMailbox::Consume_GameThread(FMassBattleFrameFogMaskReadbackData& OutData)
-{
-	FScopeLock Lock(&CriticalSection);
-	if (!bHasPendingData)
-	{
-		return false;
-	}
-	OutData = MoveTemp(PendingData);
-	bHasPendingData = false;
-	return true;
-}
 
 namespace
 {
@@ -119,7 +101,6 @@ namespace
 			SHADER_PARAMETER(float, FogOpacity)
 			SHADER_PARAMETER(FVector4f, FogColorGrade)
 			SHADER_PARAMETER(uint32, Debug)
-			SHADER_PARAMETER(uint32, DebugRevealAll)
 			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColor)
 			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, VisibilityMask)
 			SHADER_PARAMETER_SAMPLER(SamplerState, LinearSampler)
@@ -151,40 +132,6 @@ namespace
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 
-	void InitializeMassBattleFrameFogReadBuffer(
-		FRHICommandListImmediate& RHICmdList,
-		FReadBuffer& OutBuffer,
-		const TCHAR* DebugName,
-		const uint32 BytesPerElement,
-		const uint32 NumElements,
-		const EPixelFormat Format,
-		const void* SourceData,
-		const uint32 SourceBytes)
-	{
-		if (NumElements == 0 || SourceBytes == 0 || SourceData == nullptr)
-		{
-			return;
-		}
-
-		const uint32 RequiredBytes = BytesPerElement * NumElements;
-		if (!OutBuffer.Buffer.IsValid() || OutBuffer.NumBytes < RequiredBytes)
-		{
-			OutBuffer.Release();
-			const uint32 CapacityElements = FMath::RoundUpToPowerOfTwo(NumElements);
-			OutBuffer.Initialize(
-				RHICmdList,
-				DebugName,
-				BytesPerElement,
-				CapacityElements,
-				Format,
-				BUF_Dynamic);
-		}
-
-		void* Destination = RHICmdList.LockBuffer(OutBuffer.Buffer, 0, SourceBytes, RLM_WriteOnly);
-		FMemory::Memcpy(Destination, SourceData, SourceBytes);
-		RHICmdList.UnlockBuffer(OutBuffer.Buffer);
-	}
-
 	void ConfigurePipeline(
 		FRHICommandList& RHICmdList,
 		FGraphicsPipelineStateInitializer& PSO,
@@ -209,10 +156,6 @@ FMassBattleFrameFogSceneViewExtension::~FMassBattleFrameFogSceneViewExtension() 
 
 void FMassBattleFrameFogSceneViewExtension::Upload_GameThread(FMassBattleFrameFogSceneUploadData&& UploadData)
 {
-	if (!IsInGameThread())
-	{
-		return;
-	}
 	bEnabled_GameThread = UploadData.bEnabled;
 	TSharedRef<FMassBattleFrameFogSceneViewExtension, ESPMode::ThreadSafe> Self =
 		StaticCastSharedRef<FMassBattleFrameFogSceneViewExtension>(FSceneViewExtensionBase::AsShared());
@@ -225,10 +168,6 @@ void FMassBattleFrameFogSceneViewExtension::Upload_GameThread(FMassBattleFrameFo
 
 void FMassBattleFrameFogSceneViewExtension::Release_GameThread()
 {
-	if (!IsInGameThread())
-	{
-		return;
-	}
 	bEnabled_GameThread = false;
 	TSharedRef<FMassBattleFrameFogSceneViewExtension, ESPMode::ThreadSafe> Self =
 		StaticCastSharedRef<FMassBattleFrameFogSceneViewExtension>(FSceneViewExtensionBase::AsShared());
@@ -241,71 +180,47 @@ void FMassBattleFrameFogSceneViewExtension::Release_GameThread()
 
 void FMassBattleFrameFogSceneViewExtension::ResolvePendingReadback_RenderThread()
 {
-	if (!IsInRenderingThread())
-	{
-		return;
-	}
-	if (!VisibilityStateReadback || !VisibilityStateReadback->IsReady())
-	{
-		return;
-	}
+	// 同一帧完成的多次提交仅交付最新的可见性图。未完成的拷贝继续留在 GPU 队列中。
+	int32 Ready = 0;
+	while (Ready < PendingCopies.Num() && PendingCopies[Ready].Texture->IsReady()) ++Ready;
+	// 没有新图时继续显示上次的结果，渲染线程不阻塞等待。
+	if (!Ready) return;
 
-	int32 RowPitchInPixels = 0;
+	auto& Copy = PendingCopies[Ready - 1];
+	int32 RowPitch = 0;
 	int32 BufferHeight = 0;
-	const uint8* Source = static_cast<const uint8*>(
-		VisibilityStateReadback->Lock(RowPitchInPixels, &BufferHeight));
-	const int32 Width = ReadbackDimensions_RenderThread.X;
-	const int32 Height = ReadbackDimensions_RenderThread.Y;
-	if (Source
-		&& Width > 0
-		&& Height > 0
-		&& RowPitchInPixels >= Width
-		&& BufferHeight >= Height)
+	const uint8* Source = static_cast<const uint8*>(Copy.Texture->Lock(RowPitch, &BufferHeight));
+	const int32 Width = Copy.Dimensions.X;
+	const int32 Height = Copy.Dimensions.Y;
+	TArray<uint8> Cells;
+	Cells.SetNumUninitialized(Width * Height);
+	for (int32 Y = 0; Y < Height; ++Y)
 	{
-		FMassBattleFrameFogMaskReadbackData ReadbackData;
-		ReadbackData.Dimensions = ReadbackDimensions_RenderThread;
-		ReadbackData.WorldMin = ReadbackWorldMin_RenderThread;
-		ReadbackData.CellSize = ReadbackCellSize_RenderThread;
-		ReadbackData.VisibilityStates.SetNumUninitialized(Width * Height);
-		for (int32 Y = 0; Y < Height; ++Y)
-		{
-			FMemory::Memcpy(
-				ReadbackData.VisibilityStates.GetData() + Y * Width,
-				Source + Y * RowPitchInPixels,
-				Width);
-		}
-		if (ReadbackMailbox_RenderThread.IsValid())
-		{
-			ReadbackMailbox_RenderThread->Publish_RenderThread(MoveTemp(ReadbackData));
-		}
+		FMemory::Memcpy(Cells.GetData() + Y * Width, Source + Y * RowPitch, Width);
 	}
-
-	VisibilityStateReadback->Unlock();
-	VisibilityStateReadback.Reset();
+	Copy.Texture->Unlock();
+	AsyncTask(ENamedThreads::GameThread, [OnReady = MoveTemp(Copy.OnReady), Cells = MoveTemp(Cells)]() mutable
+	{
+		OnReady(MoveTemp(Cells));
+	});
+	PendingCopies.RemoveAt(0, Ready, EAllowShrinking::No);
 }
 
 void FMassBattleFrameFogSceneViewExtension::Upload_RenderThread(
 	FRHICommandListImmediate& RHICmdList,
-	const FMassBattleFrameFogSceneUploadData& UploadData)
+	FMassBattleFrameFogSceneUploadData& UploadData)
 {
-	if (!IsInRenderingThread())
-	{
-		return;
-	}
 	static_assert(sizeof(FVector4f) == sizeof(float) * 4, "Unexpected FVector4f storage.");
 
 	ResolvePendingReadback_RenderThread();
 
 	SourceCount_RenderThread = static_cast<uint32>(UploadData.VisionSourceSamples.Num());
-	InitializeMassBattleFrameFogReadBuffer(
+	MassBattleFog::Upload<float>(
 		RHICmdList,
 		VisionSourcePositionBuffer,
 		TEXT("MassBattleFrameFog.VisionSourcePositions"),
-		sizeof(float),
-		static_cast<uint32>(UploadData.VisionSourceSamples.Num() * 4),
 		PF_R32_FLOAT,
-		UploadData.VisionSourceSamples.GetData(),
-		static_cast<uint32>(UploadData.VisionSourceSamples.Num() * sizeof(FVector4f)));
+		UploadData.VisionSourceSamples);
 
 	VisionRadiusUU_RenderThread = FMath::Max(0.0f, UploadData.VisionRadiusUU);
 	VisionPredictionSeconds_RenderThread = FMath::Clamp(
@@ -319,28 +234,11 @@ void FMassBattleFrameFogSceneViewExtension::Upload_RenderThread(
 	bDebug_RenderThread = UploadData.bDebug;
 	bDebugRevealAll_RenderThread = UploadData.bDebugRevealAll;
 
-	const bool bHasSourceBuffer = SourceCount_RenderThread == 0
-		|| VisionSourcePositionBuffer.SRV.IsValid();
-	const bool bCanBuildLogicMask = UploadData.bUpdateLogicMask
-		&& UploadData.WorldMaskResource != nullptr
-		&& UploadData.WorldMaskDimensions.X > 0
-		&& UploadData.WorldMaskDimensions.Y > 0
-		&& UploadData.WorldMaskSize.X > 0.0
-		&& UploadData.WorldMaskSize.Y > 0.0
-		&& bHasSourceBuffer;
-	FTextureRHIRef LogicMaskTextureRHI = bCanBuildLogicMask
-		? UploadData.WorldMaskResource->GetRenderTargetTexture()
-		: nullptr;
-	const bool bHasLogicTarget = LogicMaskTextureRHI.IsValid();
-
-	if (!bHasLogicTarget)
-	{
-		return;
-	}
-
+	// 场景显示和逻辑视野各有刷新频率，纯显示帧不生成逻辑遮罩。
+	if (!UploadData.WorldMaskResource) return;
+	const FTextureRHIRef LogicMaskTextureRHI = UploadData.WorldMaskResource->GetRenderTargetTexture();
 	FRDGBuilder GraphBuilder(RHICmdList);
-	const bool bCanDrawVisionSources = SourceCount_RenderThread > 0
-		&& VisionSourcePositionBuffer.SRV.IsValid();
+	const bool bCanDrawVisionSources = SourceCount_RenderThread > 0;
 	TShaderMapRef<FMassBattleFrameFogWorldMaskVS> MaskVertexShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 	TShaderMapRef<FMassBattleFrameFogWorldMaskPS> MaskPixelShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 
@@ -351,6 +249,7 @@ void FMassBattleFrameFogSceneViewExtension::Upload_RenderThread(
 		const float VisibilityValue,
 		const TCHAR* PassLabel)
 	{
+		// 全图可见模式直接把逻辑遮罩填白。
 		if (UploadData.bDebugRevealAll)
 		{
 			AddClearRenderTargetPass(GraphBuilder, TargetTexture, FLinearColor::White);
@@ -358,6 +257,7 @@ void FMassBattleFrameFogSceneViewExtension::Upload_RenderThread(
 		}
 
 		AddClearRenderTargetPass(GraphBuilder, TargetTexture, FLinearColor::Black);
+		// 没有友军视野源时，保留刚清空的全黑遮罩。
 		if (!bCanDrawVisionSources)
 		{
 			return;
@@ -418,33 +318,20 @@ void FMassBattleFrameFogSceneViewExtension::Upload_RenderThread(
 			TEXT("LogicCircles"));
 	}
 
-	// Maintain at most one low-frequency staging copy.
-	if (!VisibilityStateReadback)
-	{
-		VisibilityStateReadback = MakeUnique<FRHIGPUTextureReadback>(TEXT("MassBattleFrameFog.VisibilityStateReadback"));
-		ReadbackMailbox_RenderThread = UploadData.ReadbackMailbox;
-		ReadbackDimensions_RenderThread = UploadData.WorldMaskDimensions;
-		ReadbackWorldMin_RenderThread = UploadData.WorldMaskMin;
-		ReadbackCellSize_RenderThread = UploadData.WorldMaskCellSize;
-		AddEnqueueCopyPass(
-			GraphBuilder,
-			VisibilityStateReadback.Get(),
-			LogicMaskTexture,
-			FResolveRect(0, 0, UploadData.WorldMaskDimensions.X, UploadData.WorldMaskDimensions.Y));
-	}
+	// 相机或阵营改变时，上一张图还在 GPU 中也必须保留这次提交。
+	FMaskCopy& Copy = PendingCopies.AddDefaulted_GetRef();
+	Copy.Texture = MakeUnique<FRHIGPUTextureReadback>(TEXT("MassBattleFrameFog.VisibilityStateReadback"));
+	Copy.Dimensions = UploadData.WorldMaskDimensions;
+	Copy.OnReady = MoveTemp(UploadData.OnMaskReady);
+	AddEnqueueCopyPass(GraphBuilder, Copy.Texture.Get(), LogicMaskTexture,
+		FResolveRect(0, 0, Copy.Dimensions.X, Copy.Dimensions.Y));
 	GraphBuilder.Execute();
 }
 
 void FMassBattleFrameFogSceneViewExtension::Release_RenderThread()
 {
-	if (!IsInRenderingThread())
-	{
-		return;
-	}
 	VisionSourcePositionBuffer.Release();
-	VisibilityStateReadback.Reset();
-	ReadbackMailbox_RenderThread.Reset();
-	ReadbackDimensions_RenderThread = FIntPoint::ZeroValue;
+	PendingCopies.Reset();
 	SourceCount_RenderThread = 0;
 	bEnabled_RenderThread = false;
 }
@@ -455,6 +342,7 @@ void FMassBattleFrameFogSceneViewExtension::SubscribeToPostProcessingPass(
 	FAfterPassCallbackDelegateArray& InOutPassCallbacks,
 	const bool bIsPassEnabled)
 {
+	// 迷雾在色调映射之后合成，每个视图只挂接一次。
 	if (Pass == EPostProcessingPass::Tonemap && bIsPassEnabled)
 	{
 		InOutPassCallbacks.Add(FAfterPassCallbackDelegate::CreateRaw(
@@ -473,11 +361,15 @@ FScreenPassTexture FMassBattleFrameFogSceneViewExtension::PostProcessPass_Render
 	const FSceneView& View,
 	const FPostProcessMaterialInputs& Inputs)
 {
+	// 暂停后没有下一次逻辑上传，最后一次读回由视图渲染完成。
+	ResolvePendingReadback_RenderThread();
 	const FScreenPassTextureSlice SceneColorSlice = Inputs.GetInput(EPostProcessMaterialInput::SceneColor);
+	// 未输出场景颜色的视图不参与迷雾合成。
 	if (!SceneColorSlice.IsValid())
 	{
 		return FScreenPassTexture();
 	}
+	// 关闭迷雾或全图可见时原样输出场景，省去整屏合成。
 	if (!bEnabled_RenderThread || bDebugRevealAll_RenderThread)
 	{
 		return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
@@ -489,12 +381,8 @@ FScreenPassTexture FMassBattleFrameFogSceneViewExtension::PostProcessPass_Render
 	const FScreenPassTexture SceneColor = FScreenPassTexture::CopyFromSlice(
 		GraphBuilder,
 		SceneColorSlice);
-	if (!SceneColor.IsValid())
-	{
-		return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
-	}
-
 	FScreenPassRenderTarget Output = Inputs.OverrideOutput;
+	// 后处理链可以指定输出目标，其余视图按场景尺寸创建合成目标。
 	if (!Output.IsValid())
 	{
 		Output = FScreenPassRenderTarget::CreateFromInput(
@@ -514,8 +402,8 @@ FScreenPassTexture FMassBattleFrameFogSceneViewExtension::PostProcessPass_Render
 
 	const FIntRect InputViewRect = SceneColor.ViewRect;
 	const FIntRect OutputViewRect = Output.ViewRect;
-	const bool bCanDrawVision = SourceCount_RenderThread > 0
-		&& VisionSourcePositionBuffer.SRV.IsValid();
+	const bool bCanDrawVision = SourceCount_RenderThread > 0;
+	// 友军提供的视野在屏幕遮罩上开窗，空场景保留黑色遮罩。
 	if (bCanDrawVision)
 	{
 		FVisionPassParameters* VisionPass = GraphBuilder.AllocParameters<FVisionPassParameters>();
@@ -586,7 +474,6 @@ FScreenPassTexture FMassBattleFrameFogSceneViewExtension::PostProcessPass_Render
 	CompositePS.FogOpacity = FogOpacity_RenderThread;
 	CompositePS.FogColorGrade = FogColorGrade_RenderThread;
 	CompositePS.Debug = bDebug_RenderThread ? 1u : 0u;
-	CompositePS.DebugRevealAll = 0u;
 	CompositePS.SceneColor = SceneColor.Texture;
 	CompositePS.VisibilityMask = VisibilityMask;
 	CompositePS.LinearSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();

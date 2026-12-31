@@ -15,8 +15,9 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Processors/MassBattleAgentRenderProcessor.h"
+#include "Processors/MassBattleRenderProcessor.h"
 #include "Rendering/MassBattleAgentRenderer.h"
+#include "Rendering/MassBattleAgentRendererKey.h"
 #include "MassAPIEnums.h"
 #include "MassBattleEnums.h"
 #include "MassBattleStructs.h"
@@ -37,6 +38,7 @@ struct FDeath;
 struct FAnimShared;
 struct FAnimating;
 struct FAgentRenderBatchData;
+struct FStyleType;
 struct FVisualize;
 struct FVisualizing;
 struct FStreamableHandle;
@@ -46,38 +48,45 @@ class UMassBattleAgentSubsystem;
 class UMassBattleSubsystem;
 class UMassBattleHashGridSubsystem;
 
-// Stable, lightweight identity owned by FogOfWar. Heavy interpolation state
-// remains in FVisualizing; membership changes move only ProxyId integers.
+// Stable, lightweight identity owned by FogOfWar. Membership changes move only ProxyId integers.
 struct FMassBattleFogRenderProxy
 {
 	FMassEntityHandle Entity;
-	int32 SubType = INDEX_NONE;
+	/** Session-stable renderer id from UMassBattleSubsystem::GetOrCreateAgentRendererId. */
+	int32 RendererId = INDEX_NONE;
+	int32 SubTypeIndex = INDEX_NONE;
+	FSoftObjectPath RendererClass;
 	int32 ActiveListIndex = INDEX_NONE;
 	// Canonical particle slot. Registration may temporarily use a different free slot.
 	int32 DenseBatchId = INDEX_NONE;
 	int32 DenseInstanceId = INDEX_NONE;
-	uint32 LastVisitedEpoch = 0;
-	uint32 LastVisibleEpoch = 0;
-	uint32 NiagaraAcquireTag = 0;
+	uint64 LastVisibleEpoch = 0;
 	/** Final state produced by the camera + fog broad phase for this refresh. */
 	uint8 FogVisibilityState = 0;
 	bool bFriendlyTeam = false;
 	bool bSnapOnNextUpdate = true;
-	bool bCombinationResolved = false;
 	TArray<int32> RandomSlotCache;
+	int32 RandomSlotSubIndexKey = INDEX_NONE;
 	/** Set only by a 3 Hz convergence pass; removal happens on a later pass. */
-	double PendingRemovalStartWorldTime = -1.0;
+	double PendingRemovalStartSimTime = -1.0;
 };
 
-struct FMassBattleFogSubTypeWorkSet
+struct FMassBattleFogRendererWorkSet
 {
+	FSoftObjectPath RendererClass;
+	int32 DisplaySubTypeIndex = INDEX_NONE;
+
 	/** Stable work-set membership. Swap removal moves one int32 only. */
 	TArray<int32> ActiveProxyIds;
 
-	/** Cached subset that currently owns a Particle VAT representation. */
-	TArray<int32> DenseProxyIds;
-	/** Scratch pointers paired with DenseProxyIds while rebuilding the layout. */
-	TArray<FVisualizing*> DenseRuntimes;
+	// 只在本次重排期间持有 Mass 片段地址。重排结束后仅保留已分配的数量。
+	struct FDenseEntry
+	{
+		int32 ProxyId;
+		FVisualizing* Rendering;
+	};
+	TArray<FDenseEntry> DenseEntries;
+	int32 DenseCount = 0;
 	TArray<int32> FrameBatchIds;
 
 	uint32 MembershipVersion = 0;
@@ -91,19 +100,14 @@ struct FMassBattleFogSubTypeWorkSet
 // Merges functionality from MassBattleAgentLODProcessor,
 // MassBattleAgentAnimationProcessor, and MassBattleAgentRenderProcessor.
 UCLASS(Config = Mass)
-class FOGOFWAR_API UMassBattleFogAgentRenderProcessor : public UMassBattleAgentRenderProcessor
+class FOGOFWAR_API UMassBattleFogAgentRenderProcessor : public UMassBattleRenderProcessor
 {
 	GENERATED_BODY()
 
 public:
 
 	UMassBattleFogAgentRenderProcessor();
-	virtual FString GetProcessorName() const override;
-	/** Optional game-provided snapshot. Standalone fog uses its own Mass query. */
-	TFunction<bool(const UMassBattleFogRenderSubsystem&, TArray<FVector4f>&)> SampleWorldVision;
 
-
-	
 protected:
 
 	virtual void ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager) override;
@@ -113,25 +117,31 @@ private:
 
 	/** The main entity query for this processor. */
 	FMassEntityQuery EntityQuery;
-	
-
-	/** Lightweight queries for projectile/loot interpolation (runs every frame for attached FX smoothing) */
-	FMassEntityQuery ProjectileInterpQuery;
-	FMassEntityQuery LootInterpQuery;
+	FMassEntityQuery NonAgentQuery;
 
 	/** Low-frequency all-world minimap snapshot; never enters the heavy agent render path. */
-	FMassEntityQuery MinimapSnapshotQuery;
+	FMassEntityQuery MapSnapshotQuery;
 
 	// Render admission is independent of the vision sampling cadence.
 	FMassEntityQuery VisibilityWorkSetQuery;
 
-	FMassEntityQuery VisionSourceSampleQuery;
+	struct FMapWorker
+	{
+		TArray<FVector4f> VisionSources;
+		TArray<FVector4f> FriendlyMarkers;
+		TArray<FVector4f> OtherMarkers;
+		TArray<FVector4f> FogVisible;
+		TArray<FVector4f> SceneSamples;
+	};
 
-	FParallelGatherer<FMassEntityHandle> RegistrationQueue;
-	FParallelGatherer<FVector4f> MinimapVisionSourceUnitQueue;
-	FParallelGatherer<FVector4f> MinimapFriendlyNonVisionUnitQueue;
-	FParallelGatherer<FVector4f> MinimapOtherUnitQueue;
-	FParallelGatherer<FVector4f> MinimapFogVisibleUnitQueue;
+	struct FRegistration
+	{
+		FMassEntityHandle Entity;
+		int32 UniqueID;
+	};
+	FParallelGatherer<FRegistration> RegistrationQueue;
+	// 同类收集器共用一个 TLS 缓存。一个工作线程只申请一个槽，按类别存放结果。
+	FParallelGatherer<FMapWorker> MapWorkers;
 	FParallelGatherer<FMassBattleFogAttackRevealObservation> AttackRevealQueue;
 	// Presentation-only phase. It is sampled once before the parallel minimap scan
 	// and flipped only after a new snapshot has been published on the game thread.
@@ -140,9 +150,10 @@ private:
 	TArray<FMassBattleFogRenderProxy> ProxyPool;
 	TArray<int32> FreeProxyIds;
 	TArray<int32> ProxyIdByEntityIndex;
-	TMap<int32, FMassBattleFogSubTypeWorkSet> RenderWorkSets;
+	TMap<int32, FMassBattleFogRendererWorkSet> RenderWorkSets;
 	/** One handle per renderer class; prevents repeated requests and GT sync loads. */
 	TMap<FSoftObjectPath, TSharedPtr<FStreamableHandle>> RendererClassLoadHandles;
+	TArray<TWeakObjectPtr<AMassBattleAgentRenderer>> NiagaraSpawnFailures;
 	TArray<FMassEntityHandle> ActiveRenderEntitiesScratch;
 	// UE's version-aware collection cache. Handles are replaced only when the
 	// Active membership changes; internal archetype ranges rebuild themselves
@@ -150,12 +161,12 @@ private:
 	TSharedPtr<UE::Mass::FEntityCollection> ActiveRenderEntityCollection;
 	uint64 ActiveWorkSetMembershipVersion = 1;
 	uint64 CachedActiveCollectionMembershipVersion = 0;
-	uint32 VisibilityEpoch = 0;
+	uint64 VisibilityEpoch = 0;
 	uint32 LastRenderWorkSetRevision = 0;
-	double LastFullWorkSetRefreshWorldTime = -TNumericLimits<double>::Max();
+	int32 LastConvergenceTick = INDEX_NONE;
 	bool bRenderWorkSetInitialized = false;
 	// Workers publish representation transitions; only the game thread edits work sets.
-	FParallelGatherer<int32> ChangedRepresentationTypes;
+	FParallelGatherer<int32> ChangedRepresentationRenderers;
 
 	/** Vertical extent of the 2D fog/camera HashGrid gather. */
 	UPROPERTY(Config, EditAnywhere, Category = "FogOfWar|Performance", meta = (ClampMin = "300.0", Units = "cm"))
@@ -187,19 +198,19 @@ private:
 	// Render / Batch Management Helpers
 	//----------------------------------------------------------------------------------
 
-	int32 FindOrCreateProxy(UMassAPISubsystem& MassAPI, const FMassEntityHandle Entity, int32 SubType);
+	int32 FindOrCreateProxy(const FMassEntityHandle Entity, int32 RendererId, int32 SubTypeIndex, const FSoftObjectPath& RendererClass);
 	void ActivateProxy(int32 ProxyId);
-	void DeactivateProxy(int32 ProxyId, UMassAPISubsystem* MassAPI = nullptr);
-	void ReleaseProxy(int32 ProxyId, UMassAPISubsystem* MassAPI = nullptr);
+	void DeactivateProxy(int32 ProxyId);
+	void ReleaseProxy(int32 ProxyId);
 	void QueueRendererClassLoad(const TSoftClassPtr<AMassBattleAgentRenderer>& RendererClass);
-	void RefreshActiveRenderWorkSet(FMassExecutionContext& ProcessingContext, UMassAPISubsystem& MassAPI, UMassBattleAgentSubsystem& AgentSubsystem, UMassBattleFogRenderSubsystem& FogRenderSubsystem, const bool bAllowRemoval, const double WorldTimeSeconds);
+	void RefreshActiveRenderWorkSet(FMassExecutionContext& ProcessingContext, UMassAPISubsystem& MassAPI, UMassBattleSubsystem& MassBattle, UMassBattleAgentSubsystem& AgentSubsystem, UMassBattleFogRenderSubsystem& FogRenderSubsystem, const bool bAllowRemoval, const double SimulationTime);
 	void PrepareDenseRenderFrame(
 		UMassAPISubsystem& MassAPI,
 		UMassBattleSubsystem& MassBattle,
 		TArray<FMassEntityHandle>* OutActiveRenderEntities);
 	static void SetBatchFrameCount(FAgentRenderBatchData& Data, int32 Count);
 	void WriteFogGroupSlotIndices(FAgentRenderBatchData& Data, const FVisualizing& Rendering, int32 InstanceId,
-		FMassBattleFogRenderProxy& Proxy, const FVisualize& Visualize, int32 AgentUniqueID);
+		FMassBattleFogRenderProxy& Proxy, const FStyleType& StyleType, int32 AgentUniqueID);
 
 
 
@@ -210,13 +221,13 @@ private:
 	// Animation Logic Helpers
 	//----------------------------------------------------------------------------------
 
-	void UpdateAnimBlendLevel1(FPerLevelAnimState& State, const FAnimShared& Animation, const FAnimating& Animating, EAnimState CurrentState, bool bStateChanged, float DeltaTime, const FAppear& Appear, const FAttack& Attack, const FHit& Hit, const FDeath& Death, float AttackSpeedMultiplier, bool& bOutReset0);
+	void UpdateAnimBlendLevel1(FPerLevelAnimState& State, const FAnimShared& Animation, const FAnimating& Animating, uint8 CombinationRow, EAnimState CurrentState, bool bStateChanged, float DeltaTime, const FAppear& Appear, const FAttack& Attack, const FHit& Hit, const FDeath& Death, float AttackSpeedMultiplier, bool& bOutReset0);
 
-	void UpdateAnimBlendLevel2(FPerLevelAnimState& State, const FAnimShared& Animation, const FAnimating& Animating, EAnimState CurrentState, bool bStateChanged, bool bIsFirstUpdate, float DeltaTime, const FMoving& Moving, const FAppear& Appear, const FAttack& Attack, const FHit& Hit, const FDeath& Death, float AttackSpeedMultiplier, bool& bOutReset1, bool& bOutReset2);
+	void UpdateAnimBlendLevel2(FPerLevelAnimState& State, const FAnimShared& Animation, const FAnimating& Animating, uint8 CombinationRow, EAnimState CurrentState, bool bStateChanged, bool bIsFirstUpdate, float DeltaTime, const FMoving& Moving, const FAppear& Appear, const FAttack& Attack, const FHit& Hit, const FDeath& Death, float AttackSpeedMultiplier, bool& bOutReset1, bool& bOutReset2);
 
-	void UpdateAnimBlendLevel3(FPerLevelAnimState& State, const FAnimShared& Animation, const FAnimating& Animating, EAnimState CurrentState, bool bStateChanged, bool bIsFirstUpdate, float DeltaTime, const FMoving& Moving, const FAppear& Appear, const FAttack& Attack, const FHit& Hit, const FDeath& Death, float AttackSpeedMultiplier, bool& bOutReset0, bool& bOutReset1, bool& bOutReset2);
+	void UpdateAnimBlendLevel3(FPerLevelAnimState& State, const FAnimShared& Animation, const FAnimating& Animating, uint8 CombinationRow, EAnimState CurrentState, bool bStateChanged, bool bIsFirstUpdate, float DeltaTime, const FMoving& Moving, const FAppear& Appear, const FAttack& Attack, const FHit& Hit, const FDeath& Death, float AttackSpeedMultiplier, bool& bOutReset0, bool& bOutReset1, bool& bOutReset2);
 
-	void AdvanceFrame(FPerLevelAnimState& State, int32 SlotIndex, float DeltaTime, int32 SampleRate, const FAnimShared& Animation, float MoveDirectionMultiplier, bool bSkipAdvance);
+	void AdvanceFrame(FPerLevelAnimState& State, int32 SlotIndex, float DeltaTime, int32 SampleRate, bool bSkipAdvance);
 
 	//----------------------------------------------------------------------------------
 	// Inline Helpers (Animation Calculation)
@@ -276,8 +287,8 @@ private:
 	}
 
 	// Keep the existing Fog renderer's DP0.w ABI aligned with MassBattle_UnpackDP0W.
-	// Team: 0-7, Dissolve: 8-15, LOD: 16-19, DrawLOD: 20, BeingSelect: 21, Selected: 22.
-	FORCEINLINE static float EncodeDynamicParams0(int32 Team, uint8 Dissolve, int32 LOD, bool bDrawLOD, bool bBeingSelect, bool bSelected)
+	// Team: 0-7, Dissolve: 8-15, LOD: 16-19, DrawLOD: 20, BeingSelect: 21, Selected: 22, SpriteFlipU: 25.
+	FORCEINLINE static float EncodeDynamicParams0(int32 Team, uint8 Dissolve, int32 LOD, bool bDrawLOD, bool bBeingSelect, bool bSelected, bool bSpriteFlipU = false)
 	{
 		// Team: 8 bits (0-255)
 		uint32 iTeam = FMath::Clamp(static_cast<uint32>(Team), 0u, 255u);
@@ -297,7 +308,7 @@ private:
 		// Selected: 1 bit
 		uint32 iSelected = bSelected ? 1u : 0u;
 
-		uint32 packed = (iSelected << 22) | (iBeingSelect << 21) | (iDrawLOD << 20) | (iLOD << 16) | (iDissolve << 8) | iTeam;
+		uint32 packed = (static_cast<uint32>(bSpriteFlipU) << 25) | (iSelected << 22) | (iBeingSelect << 21) | (iDrawLOD << 20) | (iLOD << 16) | (iDissolve << 8) | iTeam;
 
 		return *reinterpret_cast<float*>(&packed);
 	}
@@ -324,9 +335,13 @@ private:
 	{
 		auto ReleaseTargets = [](const auto& Targets)
 		{
+			// 结束骨骼位置纹理的驻留期。
 			if (Targets.BonePosRT) Targets.BonePosRT->RemoveFromRoot();
+			// 结束骨骼旋转纹理的驻留期。
 			if (Targets.BoneRotRT) Targets.BoneRotRT->RemoveFromRoot();
+			// 启用前帧位置插值时一并释放历史纹理。
 			if (Targets.BonePosRT_Prev) Targets.BonePosRT_Prev->RemoveFromRoot();
+			// 启用前帧旋转插值时一并释放历史纹理。
 			if (Targets.BoneRotRT_Prev) Targets.BoneRotRT_Prev->RemoveFromRoot();
 		};
 		for (const auto& Batch : CastChecked<AMassBattleAgentRenderer>(Actor)->SpawnedRenderBatches)

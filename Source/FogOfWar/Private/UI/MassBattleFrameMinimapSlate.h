@@ -3,20 +3,16 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "MassBattleMinimapSnapshot.h"
 #include "RHIUtilities.h"
 #include "Rendering/RenderingCommon.h"
 #include "Widgets/SLeafWidget.h"
 
 struct FMassBattleMinimapUploadData
 {
-	/**
-	 * Float XYZ plus a bit-cast uint in W: Team[0..9], Attacked[10], Selected[11],
-	 * FullBrightness[12].
-	 * Actual friendly/allied vision providers form a prefix.
-	 */
-	TArray<FVector4f> Units;
-	/** Fog-visible unit-only markers: attacks, permanent units, and remembered buildings. */
-	TArray<FVector4f> FogVisibleMarkers;
+	explicit FMassBattleMinimapUploadData(FMassBattleMinimapSnapshotRef InSnapshot)
+		: Snapshot(MoveTemp(InSnapshot)) {}
+	FMassBattleMinimapSnapshotRef Snapshot;
 	FVector2f MapMin = FVector2f::ZeroVector;
 	FVector2f MapSize = FVector2f(1.0f, 1.0f);
 	int32 LogicalResolution = 256;
@@ -27,8 +23,6 @@ struct FMassBattleMinimapUploadData
 	float NormalUnitColorLength = 0.58f;
 	float SelectedUnitColorLength = 1.0f;
 	bool bNormalizeTeamColorDirection = true;
-	int32 UnitCount = 0;
-	int32 VisionSourceCount = 0;
 };
 
 /** Persistent read-only GPU buffers. They are replaced only at the minimap update cadence. */
@@ -99,7 +93,6 @@ public:
 	virtual FVector2D ComputeDesiredSize(float LayoutScaleMultiplier) const override;
 
 private:
-	FMassBattleMinimapRenderDataPtr RenderData;
 	TSharedPtr<ICustomSlateElement, ESPMode::ThreadSafe> CustomDrawer;
 };
 

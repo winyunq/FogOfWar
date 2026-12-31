@@ -2,6 +2,7 @@
 #include "UI/MassBattleFrameMinimapSlate.h"
 #include "Misc/EngineVersionComparison.h"
 
+// 场景扩展使用 UE 5.8 的接口，旧版仍通过小地图材质取色。
 #if UE_VERSION_NEWER_THAN(5, 7, 0)
 #include "ScenePrivate.h"
 #include "SceneExtensions.h"
@@ -38,6 +39,7 @@ public:
         {
             FMassBattleTeamColorParameters Parameters;
             DefaultTeamColors(Parameters, GraphBuilder);
+            // 共享阵营颜色上传前，场景保留原来的颜色绑定。
             if (MinimapData && MinimapData->GetTeamColorsSRV_RenderThread())
             {
                 Parameters.Count = MinimapData->GetTeamColorCount_RenderThread();
@@ -60,11 +62,14 @@ IMPLEMENT_SCENE_EXTENSION(FMassBattleTeamColorSceneExtension);
 
 void BindMassBattleTeamColorsToScene(FSceneInterface* Scene, FMassBattleMinimapRenderDataPtr RenderData)
 {
+// 场景扩展使用 UE 5.8 的接口，旧版仍通过小地图材质取色。
 #if UE_VERSION_NEWER_THAN(5, 7, 0)
+    // 无场景的专用服务器不绑定小地图的着色资源。
     if (!Scene) return;
     ENQUEUE_RENDER_COMMAND(BindMassBattleTeamColors)(
         [Scene, RenderData = MoveTemp(RenderData)](FRHICommandListImmediate&)
         {
+            // 只有 GPU 渲染场景会消费阵营色表。
             if (FScene* RenderScene = Scene->GetRenderScene())
             {
                 RenderScene->GetExtension<FMassBattleTeamColorSceneExtension>().MinimapData = RenderData;
