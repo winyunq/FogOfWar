@@ -227,7 +227,6 @@ void FMassBattleFrameFogSceneViewExtension::Upload_RenderThread(
 		static_cast<float>(UploadData.UploadWorldTimeSeconds - UploadData.SourceSampleWorldTimeSeconds),
 		0.0f,
 		FMath::Max(0.0f, UploadData.MaxSourcePredictionSeconds));
-	FogOpacity_RenderThread = FMath::Clamp(UploadData.FogOpacity, 0.0f, 1.0f);
 	FogColorGrade_RenderThread = UploadData.FogColorGrade;
 	SceneProjectionPlaneZ_RenderThread = UploadData.SceneProjectionPlaneZ;
 	bEnabled_RenderThread = UploadData.bEnabled;
@@ -471,7 +470,7 @@ FScreenPassTexture FMassBattleFrameFogSceneViewExtension::PostProcessPass_Render
 	CompositeVS.InputViewRectMin = FVector2f(InputViewRect.Min.X, InputViewRect.Min.Y);
 	CompositeVS.InputViewRectSize = FVector2f(InputViewRect.Width(), InputViewRect.Height());
 	FMassBattleFrameFogCompositePS::FParameters CompositePS;
-	CompositePS.FogOpacity = FogOpacity_RenderThread;
+	CompositePS.FogOpacity = FogOpacity.load(std::memory_order_relaxed);
 	CompositePS.FogColorGrade = FogColorGrade_RenderThread;
 	CompositePS.Debug = bDebug_RenderThread ? 1u : 0u;
 	CompositePS.SceneColor = SceneColor.Texture;

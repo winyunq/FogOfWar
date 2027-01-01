@@ -40,7 +40,7 @@ flowchart LR
 
 场景显示与单位过滤共用同一份 `24 Hz` 紧凑视野源上传，但使用两张职责不同的 PF_G8 GPU 图：高分辨率 Visual Mask 按 `24 Hz` 用真实源位置和真实半径绘制，只供场景显示；HashGrid 对齐逻辑 Mask 按 `3 Hz` 保守绘制并异步回读，只供单位过滤。两张图不触发第二次 CPU 遍历或第二次源上传；普通渲染帧只把缓存 Visual Mask 投影一次并合成 SceneColor。不存在 Landscape 扫描、Decal/MID/MPC 或 SceneDepth 世界坐标反算。
 
-场景与小地图消费同一份视野状态，但显示强度参数彼此独立；两者默认都为 `0.30`。状态 `3` 在两者中都严格显示原始画面；状态 `0/1/2` 分别使用场景 Actor 与小地图 Widget 自己的 `0.30`，修改任一侧不会覆盖另一侧。
+场景和小地图按各自的不透明度叠加黑雾。真视野内保留原画面，修改一侧不影响另一侧。
 
 ## 状态含义
 
@@ -81,7 +81,7 @@ Fog 不通过增删 Mass Tag 表示可见性。`FRenderingTag`/`FNotRenderingTag
 
 ## 场景迷雾
 
-场景显示由相机 Scene View Extension 完成。每个渲染帧只用一个六顶点实例把已经完成的高分辨率 Visual Mask 投影到屏幕 PF_G8 `VisibilityMask`，再用一个全屏 Pass 合成 SceneColor：迷雾区为 `SceneColor * (1 - FogOpacity)`，揭开区保持原始 SceneColor。普通渲染帧的该路径与视野源数量无关。场景默认 `FogOpacity=0.30`，所以两区分别是 `70%` 与 `100%` 原画面亮度。
+场景显示由相机 Scene View Extension 完成。每个渲染帧只用一个六顶点实例把已经完成的高分辨率 Visual Mask 投影到屏幕 PF_G8 `VisibilityMask`，再用一个全屏 Pass 合成 SceneColor：迷雾区为 `SceneColor * (1 - FogOpacity)`，揭开区保持原始 SceneColor。普通渲染帧的该路径与视野源数量无关。默认使用中性调色和 `FogOpacity=0.50`，两区分别保留 `50%` 和 `100%` 的原画面亮度。
 
 源位置默认 `24 Hz` 收集并只上传一次；同一次上传以一个 `DrawPrimitive(..., InstanceCount)` GPU 实例化调用把所有真实圆写入场景 Visual Mask。XY 速度只用于该次生成时的有上限预测。普通渲染帧不会重新外推或逐源绘制；无论一个还是一万个源，屏幕投影固定为一个实例。
 
@@ -146,7 +146,7 @@ FogOfWar 在 `PostConfigInit` 把 Agent Render 所有权写入当前进程的 Ma
 | 场景 Visual Mask | `24 Hz`，默认视口分辨率，单轴最高 `2048`、总像素最高 `2,097,152` |
 | HashGrid 逻辑 Mask/回读 | `3 Hz` |
 | 场景显示 | 每个渲染帧固定 `1` 个缓存状态图投影实例 + `1` 个 SceneColor Composite Pass |
-| 场景迷雾强度 | `0.30`（独立显示参数） |
+| 场景迷雾强度 | `0.50`（独立显示参数） |
 | 小地图迷雾强度 | `0.30`（独立显示参数） |
 | Active HashGrid 垂直半高 | `4096 cm`（`DefaultMass.ini` 可调） |
 | 空闲 Niagara Batch 最短保温 | `20 s` |
@@ -158,6 +158,6 @@ FogOfWar 在 `PostConfigInit` 把 Agent Render 所有权写入当前进程的 Ma
 
 CSV 分类 `FogMassBattleRender` 暴露 `WorkSetRefresh`、`VisionGather`、`SpatialCandidates`、`FogVisibilityTests`、`FogVisibleCandidates`、`VisionGatherCandidates`、`VisionSources`、`ActiveHandleListRebuilt`、`MinimapSnapshotAgents` 和 `UploadedElements`。一次刷新只能出现一遍融合空间扫描；普通稳定帧 `WorkSetRefresh=0`，成员稳定时 `ActiveHandleListRebuilt=0`，`UploadedElements` 必须跟随最终可见 VAT 数而不是全体单位数。这些计数证明复杂度边界，不能替代目标地图的性能实测。
 
-场景蓝图 CDO 默认 `FogOpacity=0.30`，各关卡 Fog Actor 应继承该值；小地图的 `0.30` 来自独立 Widget 参数。若地图复制自曾经保存过其他数值的 Actor，必须重置场景实例覆盖，否则 C++/蓝图新默认不会覆盖已序列化的旧值。
+场景使用关卡内 Fog Actor 的 `FogOpacity`，运行时可调用 `SetFogOpacity`。小地图使用游戏设置中的“迷雾不透明度”滑条（`MinimapFogOpacity`）。两者在暂停时也能即时调整。
 
 最终性能结论必须在目标上万单位地图使用 Unreal Insights、`stat GPU` 和 RenderDoc 测量，至少记录总单位数、空间候选数、深雾剔除数、单单位雾中可见例外数、真视野数、最终 Niagara 元素/上传字节、状态纹理尺寸与各 GPU Pass 时间。

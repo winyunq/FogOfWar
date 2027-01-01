@@ -181,9 +181,7 @@ void UMassBattleFrameMinimapWidget::UploadSnapshot(FMassBattleMinimapSnapshotRef
 	UploadData.NormalUnitColorLength = NormalUnitColorLength;
 	UploadData.SelectedUnitColorLength = SelectedUnitColorLength;
 	UploadData.bNormalizeTeamColorDirection = bNormalizeTeamColorDirection;
-	// Minimap readability is independent from the stronger scene-fog treatment.
-	// Both views still consume the same visibility state; only presentation opacity differs.
-	UploadData.FogOpacity = FogDarkenOpacity;
+	RenderData->FogOpacity.store(FogDarkenOpacity, std::memory_order_relaxed);
 	// Ownership of the compact snapshot moves to the render command. The render
 	// thread uploads persistent buffers and performs all map projection/filtering.
 	RenderData->Upload_GameThread(MoveTemp(UploadData));
@@ -320,7 +318,7 @@ void UMassBattleFrameMinimapWidget::SetMinimapResolution(const int32 InResolutio
 void UMassBattleFrameMinimapWidget::SetFogDarkenOpacity(const float InOpacity)
 {
 	FogDarkenOpacity = FMath::Clamp(InOpacity, 0.0f, 1.0f);
-	PushMassBattleFrameMinimapFrame();
+	if (RenderData) RenderData->FogOpacity.store(FogDarkenOpacity, std::memory_order_relaxed);
 }
 
 void UMassBattleFrameMinimapWidget::SetVisionRadiusUU(const float InRadiusUU)

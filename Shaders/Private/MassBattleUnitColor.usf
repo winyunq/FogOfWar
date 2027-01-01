@@ -1,5 +1,6 @@
 #include "/Engine/Private/Common.ush"
 #include "/Engine/Private/DeferredShadingCommon.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
 
 Texture2D UnitBaseColor;
 
@@ -8,4 +9,55 @@ void MainPS(float4 Position : SV_Position, out float4 SceneColor : SV_Target0, o
 	float3 BaseColor = DecodeBaseColor(UnitBaseColor.Load(int3(Position.xy, 0)).rgb);
 	SceneColor = float4(BaseColor * View.PreExposure, 0);
 	SetGBufferForUnlit(GBufferB);
+}
+
+Texture2D UnitAttributes;
+
+uint SelectionMaskPS(float4 Position : SV_Position) : SV_Target0
+{
+	// The VAT masters write DP0.w's team byte and selection flag into
+	// metallic/specular only for the unit pass. Zero is outside the silhouette.
+	float2 Tag = UnitAttributes.Load(int3(Position.xy, 0)).rg;
+	return Tag.g > 0.99 ? 1u + (uint)round(Tag.r * 255.0) : 0u;
+}
+
+Texture2D<uint> SelectionMask;
+Texture2D UnitDepth;
+float4 PixelToMask;
+
+float4 SelectionOutlinePS(float4 Position : SV_Position) : SV_Target0
+{
+	float2 Pixel = Position.xy * PixelToMask.xy + PixelToMask.zw;
+	int2 Center = int2(Pixel);
+	if (SelectionMask.Load(int3(Center, 0)) != 0u) discard;
+
+	// Two screen-space shells. The inner stroke follows the silhouette,
+	// while its narrow dark edge keeps pale team colours legible on sand.
+	const int2 Offsets[12] = {
+		int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
+		int2(1,1), int2(-1,1), int2(1,-1), int2(-1,-1),
+		int2(2,0), int2(-2,0), int2(0,2), int2(0,-2)
+	};
+	uint SelectedTeam = 0u;
+	float DistanceSq = 5.0;
+	int2 Source = Center;
+	UNROLL
+	for (int i = 0; i < 12; ++i)
+	{
+		int2 SamplePixel = int2(floor(Pixel + Offsets[i] * PixelToMask.xy));
+		uint Candidate = SelectionMask.Load(int3(SamplePixel, 0));
+		float D2 = dot(float2(Offsets[i]), float2(Offsets[i]));
+		if (Candidate != 0u && D2 < DistanceSq)
+		{
+			SelectedTeam = Candidate;
+			DistanceSq = D2;
+			Source = SamplePixel;
+		}
+	}
+	if (SelectedTeam == 0u || SelectedTeam > Scene.MassBattleTeamColors.Count) discard;
+	// Reversed Z: a closer wall or non-selected unit occludes the stroke.
+	if (UnitDepth.Load(int3(Center, 0)).r > UnitDepth.Load(int3(Source, 0)).r) discard;
+	float3 Team = LinearToSrgbBranchless(Scene.MassBattleTeamColors.Colors[SelectedTeam - 1u].rgb);
+	float Stroke = 1.0 - smoothstep(1.15, 2.14, sqrt(DistanceSq));
+	return float4(lerp(0.045.xxx, Team, Stroke), lerp(0.54, 0.98, Stroke));
 }

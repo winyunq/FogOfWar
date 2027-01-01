@@ -275,7 +275,6 @@ void FMassBattleMinimapRenderData::Upload_RenderThread(
 	VisionRadiusUU_RenderThread = FMath::Max(UploadData.VisionRadiusUU, 0.0f);
 	UnitRadiusUU_RenderThread = FMath::Max(UploadData.UnitRadiusUU, 0.0f);
 	UnitMarkerScale_RenderThread = UploadData.UnitMarkerScale;
-	FogOpacity_RenderThread = FMath::Clamp(UploadData.FogOpacity, 0.0f, 1.0f);
 	CombatUnitColor_RenderThread = UploadData.CombatUnitColor;
 	NormalUnitColorLength_RenderThread = FMath::Max(UploadData.NormalUnitColorLength, 0.0f);
 	SelectedUnitColorLength_RenderThread = FMath::Max(UploadData.SelectedUnitColorLength, 0.0f);
@@ -398,6 +397,7 @@ void FMassBattleMinimapRenderData::Draw_RenderThread(
 			});
 	}
 
+	const float Opacity = FogOpacity.load(std::memory_order_relaxed);
 	// Next pass: darken only stencil 0. Units have not been drawn yet, so fog
 	// can never leak or merely dim an enemy marker.
 	{
@@ -414,7 +414,7 @@ void FMassBattleMinimapRenderData::Draw_RenderThread(
 		VSParameters.RectSize = RectSize;
 		VSParameters.OutputExtent = OutputExtentF;
 		FMassBattleMinimapFogPS::FParameters PSParameters;
-		PSParameters.FogOpacity = FogOpacity_RenderThread;
+		PSParameters.FogOpacity = Opacity;
 
 		TShaderMapRef<FMassBattleMinimapFogVS> VertexShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 		TShaderMapRef<FMassBattleMinimapFogPS> PixelShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
@@ -469,7 +469,7 @@ void FMassBattleMinimapRenderData::Draw_RenderThread(
 		VSParameters.LogicalResolution = LogicalResolution_RenderThread;
 		VSParameters.UnitRadiusUU = UnitRadiusUU_RenderThread;
 		VSParameters.UnitMarkerScale = UnitMarkerScale_RenderThread;
-		VSParameters.UnitBrightness = FMath::Clamp(1.0f - FogOpacity_RenderThread, 0.15f, 1.0f);
+		VSParameters.UnitBrightness = FMath::Clamp(1.0f - Opacity, 0.15f, 1.0f);
 		VSParameters.CombatUnitColor = FVector4f(
 			CombatUnitColor_RenderThread.R,
 			CombatUnitColor_RenderThread.G,

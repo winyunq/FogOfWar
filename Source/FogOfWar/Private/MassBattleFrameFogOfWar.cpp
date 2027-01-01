@@ -148,7 +148,6 @@ void AMassBattleFrameFogOfWar::UploadVisionSources(TArray<FVector4f> VisionSourc
 	FMassBattleFrameFogSceneUploadData SceneUpload;
 	SceneUpload.VisionSourceSamples = MoveTemp(VisionSourceSamples);
 	SceneUpload.VisionRadiusUU = FMath::Max(0.0f, TemporaryVisionRadius);
-	SceneUpload.FogOpacity = FMath::Clamp(FogOpacity, 0.0f, 1.0f);
 	SceneUpload.FogColorGrade = FVector4f(FogTint.R, FogTint.G, FogTint.B, FMath::Clamp(FogSaturation, 0.0f, 1.0f));
 	SceneUpload.SceneProjectionPlaneZ = SceneFogProjectionPlaneZ;
 	SceneUpload.MaxSourcePredictionSeconds = FMath::Max(0.0f, SceneFogSourcePredictionMaxSeconds);
@@ -226,7 +225,7 @@ void AMassBattleFrameFogOfWar::SetTemporaryVisionRadius(const float InRadius)
 void AMassBattleFrameFogOfWar::SetFogOpacity(const float InOpacity)
 {
 	FogOpacity = FMath::Clamp(InOpacity, 0.0f, 1.0f);
-	PushMassBattleFrameFogParameters();
+	if (bFogActive) ConfigureRenderFilter();
 }
 
 void AMassBattleFrameFogOfWar::SetFogDebug(const bool bInDebug)
@@ -257,6 +256,7 @@ void AMassBattleFrameFogOfWar::ConfigureRenderFilter()
 		AttackRevealDuration,
 		UnitVisibilityConvergenceRateHz,
 		UnitVisibilityRemovalDelay);
+	SceneViewExtension->FogOpacity.store(Filter->GetFogOpacity(), std::memory_order_relaxed);
 }
 
 void AMassBattleFrameFogOfWar::ResolveMapBounds()

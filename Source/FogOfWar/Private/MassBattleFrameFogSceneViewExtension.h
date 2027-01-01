@@ -19,7 +19,6 @@ struct FMassBattleFrameFogSceneUploadData
 {
 	TArray<FVector4f> VisionSourceSamples;
 	float VisionRadiusUU = 1024.0f;
-	float FogOpacity = 0.3f;
 	FVector4f FogColorGrade = FVector4f(1.0f, 1.0f, 1.0f, 1.0f);
 	float SceneProjectionPlaneZ = 0.0f;
 	float MaxSourcePredictionSeconds = 0.125f;
@@ -50,6 +49,9 @@ public:
 	void Upload_GameThread(FMassBattleFrameFogSceneUploadData&& UploadData);
 	void Release_GameThread();
 
+	// Opacity can change while simulation and vision uploads are paused.
+	std::atomic<float> FogOpacity{0.5f};
+
 	virtual void SubscribeToPostProcessingPass(
 		EPostProcessingPass Pass,
 		const FSceneView& View,
@@ -79,7 +81,6 @@ private:
 	uint32 SourceCount_RenderThread = 0;
 	float VisionRadiusUU_RenderThread = 1024.0f;
 	float VisionPredictionSeconds_RenderThread = 0.0f;
-	float FogOpacity_RenderThread = 0.3f;
 	FVector4f FogColorGrade_RenderThread = FVector4f(1.0f, 1.0f, 1.0f, 1.0f);
 	float SceneProjectionPlaneZ_RenderThread = 0.0f;
 	bool bEnabled_GameThread = false;

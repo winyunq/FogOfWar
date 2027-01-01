@@ -1303,9 +1303,11 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 
 	TArray<FAgentRenderBatchData*> AllRenderBatches;
 	TMap<FAgentRenderBatchData*, int32> StableBatchIndices;
+	std::atomic_bool bHasSelection = false;
 
 	auto ProcessAgentChunk = [&, this](FMassExecutionContext& Context)
 	{
+		bool bChunkHasSelection = false;
 		auto NumEntities = Context.GetNumEntities();
 		const auto& TracingShared = Context.GetSharedFragment<FTracingShared>();
 
@@ -1987,6 +1989,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			// Pack render data
 			const bool bBeingSelect = Flags.HasFlag(BeingSelectFlag);
 			const bool bSelected = Flags.HasFlag(SelectedFlag);
+			bChunkHasSelection |= bSelected;
 			float PackedTeamDissolve = EncodeDynamicParams0(Rendering.MaterialTeamIndex(Team.index), FinalDissolve, Rendering.CurrentLOD, /*bDrawLOD=*/false, bBeingSelect, bSelected, Rendering.bSpriteFlipU);
 			float PackedFrames01 = EncodeFrames01(FinalFrame0, FinalFrame1);
 			float PackedData2 = EncodeFrame2AndLerps(static_cast<uint16>(FinalFrame2), FinalLerp0, FinalLerp1);
@@ -2091,12 +2094,15 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				FogLastSeen->SnapshotRotation = FinalRotation;
 				FogLastSeen->SnapshotScale = FinalScale;
 				FogLastSeen->SnapshotDynamicParams0 = DynamicParams0;
+				// A last-seen building remembers its appearance, never a local selection.
+				FogLastSeen->SnapshotDynamicParams0.W = EncodeDynamicParams0(Rendering.MaterialTeamIndex(Team.index),
+					FinalDissolve, Rendering.CurrentLOD, false, false, false, Rendering.bSpriteFlipU);
 				FogLastSeen->SnapshotHealthBar = HealthSnapshot;
 				FogLastSeen->SnapshotLOD = UE::FogOfWar::Private::MakeMeshIndex(Rendering, Data.Combination.NumCombinations);
 				FogLastSeen->SnapshotStyle = StyleTypeList[i].Index;
 			}
 		}
-
+		if (bChunkHasSelection) bHasSelection.store(true, std::memory_order_relaxed);
 	};
 
 	{
@@ -2504,6 +2510,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 
 			const bool bBeingSelect = Flags.HasFlag(BeingSelectFlag);
 			const bool bSelected = Flags.HasFlag(SelectedFlag);
+			if (bSelected && !bRegisterRememberedSnapshot) bHasSelection.store(true, std::memory_order_relaxed);
 			float PackedTeamDissolve = EncodeDynamicParams0(Rendering.MaterialTeamIndex(Team.index), Animating.Dissolve, Rendering.CurrentLOD, /*bDrawLOD=*/false, bBeingSelect, bSelected, Rendering.bSpriteFlipU);
 			float PackedFrames01 = EncodeFrames01(static_cast<float>(Animating.PackSnapshot.CurrentFrame0), static_cast<float>(Animating.PackSnapshot.CurrentFrame1));
 			float PackedData2 = EncodeFrame2AndLerps(static_cast<uint16>(Animating.PackSnapshot.CurrentFrame2), Animating.PackSnapshot.Lerp0, Animating.PackSnapshot.Lerp1);
@@ -2699,6 +2706,12 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 		}
 		RegistrationQueue.Reset();
 	} // End of bIsSimTick block for registration
+
+	// Reuse the packed selection flags. No extra entity query or screen pass for an empty selection.
+	if (UnitColorView)
+	{
+		UnitColorView->bHasSelection.store(bHasSelection.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	}
 
 	// The filtered agent pass now owns its final slots. Resolve attached effects against those
 	// poses before uploading the agent batches. This query excludes all agent archetypes.

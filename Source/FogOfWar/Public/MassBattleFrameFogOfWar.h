@@ -107,10 +107,10 @@ protected:
 	float FogOpacity = 0.50f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "FogOfWar|MassBattleFrame|Parameters", meta = (ClampMin = "0.0", ClampMax = "1.0"))
-	float FogSaturation = 0.60f;
+	float FogSaturation = 1.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "FogOfWar|MassBattleFrame|Parameters")
-	FLinearColor FogTint = FLinearColor(0.78f, 1.03f, 1.02f, 1.0f);
+	FLinearColor FogTint = FLinearColor::White;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "FogOfWar|MassBattleFrame|Parameters")
 	bool bFogDebug = false;
