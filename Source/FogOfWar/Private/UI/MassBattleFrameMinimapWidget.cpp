@@ -176,6 +176,7 @@ void UMassBattleFrameMinimapWidget::UploadSnapshot(FMassBattleMinimapSnapshotRef
 	UploadData.LogicalResolution = MinimapResolution;
 	UploadData.VisionRadiusUU = VisionRadiusUU;
 	UploadData.UnitRadiusUU = UnitRadiusUU;
+	UploadData.UnitMarkerScale = UnitMarkerScale;
 	UploadData.CombatUnitColor = CombatUnitColor;
 	UploadData.NormalUnitColorLength = NormalUnitColorLength;
 	UploadData.SelectedUnitColorLength = SelectedUnitColorLength;
@@ -331,6 +332,12 @@ void UMassBattleFrameMinimapWidget::SetVisionRadiusUU(const float InRadiusUU)
 void UMassBattleFrameMinimapWidget::SetUnitRadiusUU(const float InRadiusUU)
 {
 	UnitRadiusUU = FMath::Max(0.0f, InRadiusUU);
+	PushMassBattleFrameMinimapFrame();
+}
+
+void UMassBattleFrameMinimapWidget::SetUnitMarkerScale(float InScale)
+{
+	UnitMarkerScale = InScale;
 	PushMassBattleFrameMinimapFrame();
 }
 

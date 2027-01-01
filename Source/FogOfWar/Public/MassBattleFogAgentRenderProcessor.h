@@ -115,6 +115,8 @@ protected:
 
 private:
 
+	TSharedPtr<class FMassBattleUnitColorViewExtension, ESPMode::ThreadSafe> UnitColorView;
+
 	/** The main entity query for this processor. */
 	FMassEntityQuery EntityQuery;
 	FMassEntityQuery NonAgentQuery;

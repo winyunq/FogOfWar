@@ -32,6 +32,7 @@ namespace
 			SHADER_PARAMETER(FVector2f, MapSize)
 			SHADER_PARAMETER(uint32, LogicalResolution)
 			SHADER_PARAMETER(float, UnitRadiusUU)
+			SHADER_PARAMETER(float, UnitMarkerScale)
 			SHADER_PARAMETER(float, UnitBrightness)
 			SHADER_PARAMETER(FVector4f, CombatUnitColor)
 			SHADER_PARAMETER(float, NormalUnitColorLength)
@@ -273,6 +274,7 @@ void FMassBattleMinimapRenderData::Upload_RenderThread(
 	LogicalResolution_RenderThread = static_cast<uint32>(FMath::Max(UploadData.LogicalResolution, 1));
 	VisionRadiusUU_RenderThread = FMath::Max(UploadData.VisionRadiusUU, 0.0f);
 	UnitRadiusUU_RenderThread = FMath::Max(UploadData.UnitRadiusUU, 0.0f);
+	UnitMarkerScale_RenderThread = UploadData.UnitMarkerScale;
 	FogOpacity_RenderThread = FMath::Clamp(UploadData.FogOpacity, 0.0f, 1.0f);
 	CombatUnitColor_RenderThread = UploadData.CombatUnitColor;
 	NormalUnitColorLength_RenderThread = FMath::Max(UploadData.NormalUnitColorLength, 0.0f);
@@ -466,6 +468,7 @@ void FMassBattleMinimapRenderData::Draw_RenderThread(
 		VSParameters.MapSize = MapSize_RenderThread;
 		VSParameters.LogicalResolution = LogicalResolution_RenderThread;
 		VSParameters.UnitRadiusUU = UnitRadiusUU_RenderThread;
+		VSParameters.UnitMarkerScale = UnitMarkerScale_RenderThread;
 		VSParameters.UnitBrightness = FMath::Clamp(1.0f - FogOpacity_RenderThread, 0.15f, 1.0f);
 		VSParameters.CombatUnitColor = FVector4f(
 			CombatUnitColor_RenderThread.R,
@@ -527,6 +530,7 @@ void FMassBattleMinimapRenderData::Draw_RenderThread(
 		VSParameters.MapSize = MapSize_RenderThread;
 		VSParameters.LogicalResolution = LogicalResolution_RenderThread;
 		VSParameters.UnitRadiusUU = UnitRadiusUU_RenderThread;
+		VSParameters.UnitMarkerScale = UnitMarkerScale_RenderThread;
 		VSParameters.UnitBrightness = 1.0f;
 		VSParameters.CombatUnitColor = FVector4f(
 			CombatUnitColor_RenderThread.R,

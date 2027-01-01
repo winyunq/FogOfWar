@@ -13,6 +13,7 @@ float2 MapMin;
 float2 MapSize;
 uint LogicalResolution;
 float UnitRadiusUU;
+float UnitMarkerScale;
 float UnitBrightness;
 float4 CombatUnitColor;
 float NormalUnitColorLength;
@@ -86,7 +87,7 @@ FUnitVSToPS UnitVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
 	const bool bFullBrightness = (PackedState & (1u << 12)) != 0u;
 	const bool bValid = TeamID < TeamColorCount;
 	const float2 CenterPixel = WorldToWidgetPixel(Unit.xy);
-	const float2 DiameterPixels = RoundedParticleDiameterPixels(UnitRadiusUU);
+	const float2 DiameterPixels = RoundedParticleDiameterPixels(UnitRadiusUU) * UnitMarkerScale;
 	const float2 PixelPosition = CenterPixel + (QuadCorners[VertexID] - 0.5) * DiameterPixels;
 	Output.Position = bValid ? PixelToClip(PixelPosition) : float4(-2.0, -2.0, 0.0, 1.0);
 	float4 TeamColor = bValid ? TeamColors[TeamID] : 0.0.xxxx;

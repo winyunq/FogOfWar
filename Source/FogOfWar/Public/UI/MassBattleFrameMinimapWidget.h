@@ -79,6 +79,9 @@ public:
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "FogOfWar|MassBattleFrame Minimap")
 	float GetUnitRadiusUU() const { return UnitRadiusUU; }
 
+	/** Screen-space size of unit dots, independent of world-space sight and marker radii. */
+	void SetUnitMarkerScale(float InScale);
+
 	/** Reads configured nation colors into the caller-owned canonical palette. */
 	void LoadConfiguredTeamColors(TArray<FLinearColor>& OutTeamColors) const;
 	/** The one render submission path for a complete TeamId-to-color palette. */
@@ -104,6 +107,7 @@ protected:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MassBattleFrame Minimap|Units", meta = (ClampMin = "0.0", UIMin = "0.0", Units = "cm", DisplayName = "Unit Radius"))
 	float UnitRadiusUU = 100.0f;
+	float UnitMarkerScale = 1.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MassBattleFrame Minimap|Fog", meta = (ClampMin = "0.0", ClampMax = "1.0", UIMin = "0.0", UIMax = "1.0", DisplayName = "Fog Opacity"))
 	float FogDarkenOpacity = 0.3f;

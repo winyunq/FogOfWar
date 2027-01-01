@@ -8,6 +8,7 @@
 #include "FogOfWarModule.h"
 #include "MassBattleFogCadence.h"
 #include "MassBattleFogVisionSourceFragment.h"
+#include "MassBattleUnitColorViewExtension.h"
 #include "ProfilingDebugging/CsvProfiler.h"
 #include "Subsystems/MassBattleFogRenderSubsystem.h"
 #include "NiagaraEmitter.h"
@@ -63,6 +64,7 @@ namespace UE::FogOfWar::Private
 #include "Fragments/Animation.h"
 #include "Fragments/Health.h"
 #include "Fragments/HealthBar.h"
+#include "Rendering/MassBattleHealthDisplay.h"
 #include "Fragments/TextPop.h"
 #include "Fragments/Render.h"
 #include "Fragments/LOD.h"
@@ -1214,6 +1216,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 	// state, or the Niagara logic-tick timestamp.
 	if (!MB.IsSubFrameScheduled(ESubFrame::Subtick3)) return;
 	const bool bIsSimTick = MB.IsSimulationTick();
+	const int32 HealthDisplayMode = FMassBattleHealthDisplay::Mode;
 	const float SimDeltaTime = MB.GetCalculatedStepTime();
 	const double FogWorldTimeSeconds = World->GetTimeSeconds();
 	// 只有逻辑帧会产生新的单位暴露事件。
@@ -1821,10 +1824,11 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 					Data.ScaleArray[InstanceId] = FogLastSeen->SnapshotScale;
 				}
 				Data.DynamicParams0_Array[InstanceId] = FogLastSeen->SnapshotDynamicParams0;
-				Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array[InstanceId] = FogLastSeen->SnapshotHealthBar;
+				const FVector3f RememberedHealth = FMassBattleHealthDisplay::Primary(HealthDisplayMode, FogLastSeen->SnapshotHealthBar);
+				Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array[InstanceId] = RememberedHealth;
 				if (Data.bUseHealthBarDetailsArray)
 				{
-					Data.HealthBarDetailsArray[InstanceId] = FVector4f(0.f, -1.f, 0.f, -1.f);
+					Data.HealthBarDetailsArray[InstanceId] = FVector4f(RememberedHealth.X, -1.f, 0.f, -1.f);
 				}
 				if (Data.bUseCustomDataArray)
 				{
@@ -1976,9 +1980,9 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			const uint8 FinalPoisonFx = Animating.PoisonFxInterped;
 			const uint8 FinalHitGlow = Animating.HitGlow;
 			const uint8 FinalDissolve = Animating.Dissolve;
-			const float FinalHBOpacity = HealthBar.Opacity;
-			const float FinalHBCurrentRatio = HealthBar.CurrentRatio;
-			const float FinalHBTargetRatio = HealthBar.TargetRatio;
+			const bool bCanDisplayHealth = !Rendering.bHiddenLocally && !Rendering.bRenderHidden
+				&& !Flags.HasFlag(DyingFlag) && !Flags.HasFlag(static_cast<EEntityFlags>(EBattleFlags::PendingDestroy));
+			const FVector3f HealthSnapshot = FMassBattleHealthDisplay::Snapshot(HealthBar, bCanDisplayHealth);
 
 			// Pack render data
 			const bool bBeingSelect = Flags.HasFlag(BeingSelectFlag);
@@ -2033,14 +2037,14 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			Data.DynamicParams0_Array[InstanceId] = DynamicParams0;
 			if (Data.bUseHealthBarDetailsArray)
 			{
-				const bool bCanDisplay = !Flags.HasFlag(DyingFlag) && !Flags.HasFlag(static_cast<EEntityFlags>(EBattleFlags::PendingDestroy));
-				const FMassBattleHealthBarRows Rows = Rendering.PackLocalHealthBar(HealthBar, bCanDisplay, bSelected);
+				const FMassBattleHealthBarRows Rows = FMassBattleHealthDisplay::WithDetails(
+					HealthDisplayMode, Rendering, HealthBar, bCanDisplayHealth, bSelected);
 				Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array[InstanceId] = Rows.OpacityCurrentTarget;
 				Data.HealthBarDetailsArray[InstanceId] = Rows.Details;
 			}
 			else
 			{
-				Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array[InstanceId] = FVector3f(FinalHBOpacity, FinalHBCurrentRatio, FinalHBTargetRatio);
+				Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array[InstanceId] = FMassBattleHealthDisplay::Primary(HealthDisplayMode, HealthSnapshot);
 			}
 			if (Data.bUseCustomDataArray)
 			{
@@ -2087,7 +2091,7 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				FogLastSeen->SnapshotRotation = FinalRotation;
 				FogLastSeen->SnapshotScale = FinalScale;
 				FogLastSeen->SnapshotDynamicParams0 = DynamicParams0;
-				FogLastSeen->SnapshotHealthBar = FVector3f(FinalHBOpacity, FinalHBCurrentRatio, FinalHBTargetRatio);
+				FogLastSeen->SnapshotHealthBar = HealthSnapshot;
 				FogLastSeen->SnapshotLOD = UE::FogOfWar::Private::MakeMeshIndex(Rendering, Data.Combination.NumCombinations);
 				FogLastSeen->SnapshotStyle = StyleTypeList[i].Index;
 			}
@@ -2517,9 +2521,10 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 			const FVector4f SlotDynamicParams = bRegisterRememberedSnapshot
 				? RegisterLastSeen->SnapshotDynamicParams0
 				: DynamicParams0;
-			const FVector3f SlotHealthBar = bRegisterRememberedSnapshot
+			const FVector3f SlotHealthBar = FMassBattleHealthDisplay::Primary(HealthDisplayMode, bRegisterRememberedSnapshot
 				? RegisterLastSeen->SnapshotHealthBar
-				: FVector3f(HealthBar.Opacity, HealthBar.CurrentRatio, HealthBar.TargetRatio);
+				: FMassBattleHealthDisplay::Snapshot(HealthBar, !Rendering.bHiddenLocally && !Rendering.bRenderHidden
+					&& !Flags.HasFlag(DyingFlag) && !Flags.HasFlag(static_cast<EEntityFlags>(EBattleFlags::PendingDestroy))));
 			const int32 SlotLOD = bRegisterRememberedSnapshot
 				? RegisterLastSeen->SnapshotLOD
 				: UE::FogOfWar::Private::MakeMeshIndex(Rendering, Data.Combination.NumCombinations);
@@ -2610,8 +2615,9 @@ void UMassBattleFogAgentRenderProcessor::Execute(FMassEntityManager& EntityManag
 				Data.ScaleArray[NewInstanceId] = SlotScale;
 			}
 			Data.DynamicParams0_Array[NewInstanceId] = SlotDynamicParams;
-			Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array[NewInstanceId] =
-				SlotHealthBar;
+			Data.HealthBar_Opacity_CurrentRatio_TargetRatio_Array[NewInstanceId] = SlotHealthBar;
+			if (Data.bUseHealthBarDetailsArray)
+				Data.HealthBarDetailsArray[NewInstanceId] = FVector4f(SlotHealthBar.X, -1.f, 0.f, -1.f);
 			Data.CurrentLODArray[NewInstanceId] = SlotLOD;
 			WriteFogGroupSlotIndices(Data, Rendering, NewInstanceId, RegisterProxy, StyleType, Determinism.UniqueID);
 			Data.StyleArray[NewInstanceId] = SlotStyle;
@@ -2961,6 +2967,12 @@ int32 UMassBattleFogAgentRenderProcessor::AddRenderBatch(AMassBattleAgentRendere
 
 	System->SetVariableStaticMesh(TEXT("AgentMesh"), RendererActor->AgentMesh);
 	System->SetCastShadow(RendererActor->bCastShadows);
+	// Keep channel 0 for shadow casting. Channel 2 marks the visible unit pixels.
+	if (!UnitColorView)
+	{
+		UnitColorView = FSceneViewExtensions::NewExtension<FMassBattleUnitColorViewExtension>(GetWorld());
+	}
+	System->SetLightingChannels(true, false, true);
 
 	TArray<FNiagaraVariable> UserVars;
 	System->GetOverrideParameters().GetParameters(UserVars);

@@ -1,0 +1,11 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+Texture2D UnitBaseColor;
+
+void MainPS(float4 Position : SV_Position, out float4 SceneColor : SV_Target0, out float4 GBufferB : SV_Target1)
+{
+	float3 BaseColor = DecodeBaseColor(UnitBaseColor.Load(int3(Position.xy, 0)).rgb);
+	SceneColor = float4(BaseColor * View.PreExposure, 0);
+	SetGBufferForUnlit(GBufferB);
+}

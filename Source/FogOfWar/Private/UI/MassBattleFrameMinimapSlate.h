@@ -18,6 +18,7 @@ struct FMassBattleMinimapUploadData
 	int32 LogicalResolution = 256;
 	float VisionRadiusUU = 4000.0f;
 	float UnitRadiusUU = 100.0f;
+	float UnitMarkerScale = 1.0f;
 	float FogOpacity = 0.3f;
 	FLinearColor CombatUnitColor = FLinearColor::White;
 	float NormalUnitColorLength = 0.58f;
@@ -58,6 +59,7 @@ private:
 	uint32 LogicalResolution_RenderThread = 256;
 	float VisionRadiusUU_RenderThread = 4000.0f;
 	float UnitRadiusUU_RenderThread = 100.0f;
+	float UnitMarkerScale_RenderThread = 1.0f;
 	float FogOpacity_RenderThread = 0.3f;
 	FLinearColor CombatUnitColor_RenderThread = FLinearColor::White;
 	float NormalUnitColorLength_RenderThread = 0.58f;
